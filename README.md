@@ -1,0 +1,122 @@
+# rsnet
+
+rsnet is a Rust implementation of [csnet](../csnet), the C application programming library for communicating over a
+[SCION](https://docs.scion.org/en/latest/overview.html) network. It offers two APIs:
+
+- **The csnet C API, unchanged.** The headers in `include/scion/` are the csnet headers, and the library is built as
+  `libscion.a` (and `libscion.so`), so applications written in C link against it exactly as against csnet. The C
+  examples (`examples/`), the command line tools (`cmd/`) and the end-to-end tests (`tests/e2e/`) are the csnet C
+  programs, unmodified.
+- **A Rust API** (`scion::api`) for applications written in Rust, with a BSD-socket-like `Socket`, path selection
+  policies and selectors, SCMP error handling and packet timestamps. See `examples/udp.rs`.
+
+The library itself, including its unit tests, is written in Rust. See [DESIGN.md](./DESIGN.md) for how the code is
+organized and how it relates to csnet.
+
+### Feature Summary
+
+Same as csnet:
+
+- Linux, MacOS and ESP32 support
+- UDP over SCION
+- QUIC over SCION (optional, `BUILD_QUIC` / the cargo feature `quic`, also on the ESP32), see [docs/quic.md](./docs/quic.md)
+- Verification of the path segments with the TRCs of the control-plane PKI (`scion_network_load_trcs()`)
+- SCMP (ICMP for SCION)
+- Explicit SCION path selection
+- Path selection policies
+- Automatic DNS-based end-host bootstrapping
+- SCION ping and traceroute tools
+
+## Requirements
+
+- a Rust toolchain (edition 2024, Rust 1.85 or newer), see <https://rustup.rs>
+- for the C examples, command line tools and e2e tests: CMake 3.22 or newer and a C compiler
+
+Unlike csnet, the library has no native dependencies to fetch and build (HTTP/2, protobuf, DNS, the X.509 and CMS
+parsing of the PKI, QUIC and TLS are Rust crates or Rust code, see `Cargo.toml`). Only the C tests of the QUIC library
+build dependencies of their own: their test server is the one of csnet, with ngtcp2, picotls and mbedTLS.
+
+## Building
+
+### As a Rust crate
+
+```bash
+cargo build --release     # target/release/libscion.a, libscion.so and the rlib
+cargo build --release --features quic   # with the QUIC library of scion/scion_quic.h
+cargo test                # the unit tests
+cargo run --example udp   # a Rust example, see examples/udp.rs
+```
+
+### With CMake (library, C examples, command line tools)
+
+```bash
+cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_LIB=ON -DBUILD_CMD=ON -DBUILD_EXAMPLES=ON -DBUILD_TESTS=OFF -B build-release
+cmake --build build-release
+```
+
+The options are the ones of csnet (`BUILD_LIB`, `BUILD_CMD`, `BUILD_EXAMPLES`, `BUILD_TESTS`, `BUILD_QUIC`,
+`BUILD_BENCHMARKS`, without `BUILD_DOCS` and `SCION_QUIC_TLS`). CMake calls `cargo build` and exposes the result as the
+imported target `scion`, so that `target_link_libraries(my_app PRIVATE scion)` works as it does for csnet. With
+`BUILD_QUIC`, the library is built with the feature `quic` and the target `scion_quic` links it: one static library
+can hold the Rust standard library only once, so `scion_quic` is part of `libscion.a` instead of a library of its own.
+
+To install the library and the headers:
+
+```bash
+cmake --install build-release --prefix "your installation directory"
+```
+
+The installation produces `lib/libscion.a` and the headers in `include/scion`. A C application links `libscion.a`
+together with the system libraries that Rust's standard library needs: `-lpthread -ldl -lm -lresolv`.
+
+## Local SCION Network Setup
+
+Same as for csnet (Go 1.23 or newer is required): run `scripts/setup-network.sh` once, then start the network with
+`sudo scripts/run-testnet.sh`. Press `Ctrl+C` to shut it down.
+
+## Running the Tests
+
+The unit tests are Rust tests:
+
+```bash
+cargo test
+cargo test --features quic   # also the tests of the QUIC crypto
+```
+
+With `-DBUILD_QUIC=ON`, CTest also runs the QUIC tests of csnet (`tests/unit/quic`, in C) against the Rust QUIC client
+(label `unit`). Their server is the test server of csnet, built with ngtcp2, picotls and mbedTLS, which are downloaded.
+
+The end-to-end tests (C programs against the local SCION network, see above) run with CTest. Make sure no local SCION
+network is running:
+
+```bash
+cmake -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTS=ON -DBUILD_EXAMPLES=ON -B build-debug
+cmake --build build-debug
+sudo ctest --extra-verbose --output-on-failure --test-dir build-debug            # everything
+sudo ctest --extra-verbose --output-on-failure -L unit --test-dir build-debug    # only the unit tests
+sudo ctest --extra-verbose --output-on-failure -L e2e --test-dir build-debug     # only the e2e tests
+```
+
+### Running the Benchmarks
+
+The benchmarks are the ones of csnet (`benchmarks/bench_socket.cc`, [Google Benchmark](https://github.com/google/benchmark),
+C++), built against the Rust library. Build them in Release mode:
+
+```bash
+cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_BENCHMARKS=ON -B build-bench
+cmake --build build-bench --target benchmarks
+ctest --extra-verbose -L benchmark --test-dir build-bench
+```
+
+`build-bench/benchmarks/benchmarks` takes the options of Google Benchmark, e.g. `--benchmark_filter=<regex>`.
+
+## Differences to csnet
+
+- ESP32: see [esp32/README.md](./esp32/README.md).
+- QUIC: the client is quinn-proto with rustls instead of ngtcp2 with picotls or quictls, see [docs/quic.md](./docs/quic.md).
+- PKI: the certificates and TRCs are parsed by the library (a small DER reader) and verified with the RustCrypto
+  crates instead of mbedTLS. The rules of the PKI are the ones of csnet.
+- Memory is managed by Rust. The C API is unchanged, so objects handed to C (topologies, networks, sockets, paths,
+  path collections) still have to be released with the corresponding `scion_*_free` / `scion_close` function.
+- The `scion_list` and `scion_map` utilities are internal to csnet and have no counterpart: the library uses `Vec` and
+  `HashMap`.

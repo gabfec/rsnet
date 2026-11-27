@@ -244,31 +244,11 @@ pub unsafe extern "C" fn scion_path_get_metadata(path: *const Path) -> *const Sc
     }
 }
 
-fn interfaces_text(meta: &PathMetadata) -> String {
-    let interfaces = &meta.interfaces;
-    if interfaces.is_empty() {
-        return String::new();
-    }
-    // Print first AS
-    let mut out = format!("{} {}>", interfaces[0].ia, interfaces[0].id);
-    // Print Intermediate ASes
-    for i in 0..interfaces.len().saturating_sub(2) / 2 {
-        let in_intf = &interfaces[i * 2 + 1];
-        let out_intf = &interfaces[i * 2 + 2];
-        out.push_str(&format!("{} {} {}>", in_intf.id, in_intf.ia, out_intf.id));
-    }
-    // Print last AS
-    let last = &interfaces[interfaces.len() - 1];
-    out.push_str(&format!("{} {}", last.id, last.ia));
-    out
-}
-
-/// The text `scion_path_print` prints.
+/// The text `scion_path_print` prints: nothing for a path without metadata.
 pub fn path_text(path: &Path) -> String {
     match (path.path_type, &path.metadata) {
-        (PathType::Empty, _) => "Hops: Empty Path\n".to_string(),
-        (PathType::Scion, Some(meta)) => format!("Hops: [{}] MTU: {}\n", interfaces_text(meta), meta.mtu),
         (PathType::Scion, None) => String::new(),
+        _ => format!("{}\n", path),
     }
 }
 
@@ -401,34 +381,7 @@ pub unsafe extern "C" fn scion_path_collection_as_array(
 
 /// The text `scion_path_collection_print` prints.
 pub fn collection_text(paths: &PathCollection) -> String {
-    if paths.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from("Available paths:\n");
-    let mut length = 0;
-    for (i, path) in paths.iter().enumerate() {
-        if path.path_type == PathType::Empty {
-            if i == 0 {
-                out.push_str("0 Hops:\n");
-            }
-        } else {
-            if path.metadata.as_ref().is_none_or(|m| m.interfaces.is_empty()) {
-                out.push_str(&format!(
-                    "[{}]: Path priniting unavailable due to missing metadata.                     (IMPORTANT: deserialized paths can never be printed as the metadata is never present)\n",
-                    i
-                ));
-                continue;
-            }
-            let current_length = path.num_hops();
-            if current_length > length {
-                length = current_length;
-                out.push_str(&format!("{} Hops:\n", length));
-            }
-        }
-        out.push_str(&format!("[{}]:  ", i));
-        out.push_str(&path_text(path));
-    }
-    out
+    paths.to_string()
 }
 
 /// Prints a path collection to stdout.

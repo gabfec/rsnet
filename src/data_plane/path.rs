@@ -188,6 +188,31 @@ impl Path {
     }
 }
 
+/// Formats the hops and the MTU of a path like `scion_path_print`, for example
+/// `Hops: [1-ff00:0:110 1>2 1-ff00:0:111 3>4 1-ff00:0:112] MTU: 1400`. A path that was received in a packet has no
+/// metadata, so its hops are unknown.
+impl std::fmt::Display for Path {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let meta = match (self.path_type, &self.metadata) {
+            (PathType::Empty, _) => return f.write_str("Hops: Empty Path"),
+            (PathType::Scion, None) => return f.write_str("Hops: unknown (no metadata)"),
+            (PathType::Scion, Some(meta)) => meta,
+        };
+        f.write_str("Hops: [")?;
+        let interfaces = &meta.interfaces;
+        if let (Some(first), Some(last)) = (interfaces.first(), interfaces.last()) {
+            write!(f, "{} {}>", first.ia, first.id)?;
+            // The intermediate ASes, each with the interface the path enters and the one it leaves the AS at
+            for i in 0..interfaces.len().saturating_sub(2) / 2 {
+                let (entry, exit) = (&interfaces[2 * i + 1], &interfaces[2 * i + 2]);
+                write!(f, "{} {} {}>", entry.id, entry.ia, exit.id)?;
+            }
+            write!(f, "{} {}", last.id, last.ia)?;
+        }
+        write!(f, "] MTU: {}", meta.mtu)
+    }
+}
+
 /// The meta header of a SCION path.
 ///
 /// ```text
@@ -852,5 +877,30 @@ mod tests {
         assert!(!a.is_same(&b));
         b.metadata = None;
         assert!(!a.is_same(&b));
+    }
+
+    #[test]
+    fn display_shows_the_hops_and_the_mtu() {
+        let ia = |s: &str| Ia::parse(s).unwrap();
+        let mut path = Path::new(ia("1-ff00:0:110"), ia("1-ff00:0:112"), PathType::Scion, vec![]);
+        assert_eq!(path.to_string(), "Hops: unknown (no metadata)");
+
+        path.metadata = Some(PathMetadata {
+            interfaces: vec![
+                PathInterface { id: 1, ia: ia("1-ff00:0:110") },
+                PathInterface { id: 2, ia: ia("1-ff00:0:111") },
+                PathInterface { id: 3, ia: ia("1-ff00:0:111") },
+                PathInterface { id: 4, ia: ia("1-ff00:0:112") },
+            ],
+            mtu: 1400,
+            ..Default::default()
+        });
+        assert_eq!(path.to_string(), "Hops: [1-ff00:0:110 1>2 1-ff00:0:111 3>4 1-ff00:0:112] MTU: 1400");
+
+        // A path between two neighbours has no intermediate AS
+        path.metadata.as_mut().unwrap().interfaces.drain(1..3);
+        assert_eq!(path.to_string(), "Hops: [1-ff00:0:110 1>4 1-ff00:0:112] MTU: 1400");
+
+        assert_eq!(Path::empty(Ia(1)).to_string(), "Hops: Empty Path");
     }
 }

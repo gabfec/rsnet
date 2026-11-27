@@ -41,7 +41,7 @@
 //! # }
 //! ```
 
-use std::io::IoSliceMut;
+use std::io::{IoSlice, IoSliceMut};
 use std::net::SocketAddr;
 use std::os::fd::RawFd;
 use std::sync::Arc;
@@ -54,7 +54,7 @@ pub use crate::common::path_collection::PathCollection;
 #[cfg(not(target_os = "espidf"))]
 pub use crate::control_plane::bootstrapper::bootstrap;
 pub use crate::control_plane::network::Network;
-pub use crate::control_plane::path_fetch::fetch as fetch_paths_with_options;
+pub use crate::control_plane::path_fetch::{FETCH_OPT_DEBUG, fetch as fetch_paths_with_options};
 pub use crate::control_plane::path_metadata::{GeoCoordinates, IfId, LinkType, PathInterface, PathMetadata};
 pub use crate::control_plane::policy::{
     self, HighestBandwidth, HighestMtu, LeastHops, LowestLatency, MinMtu, PathPolicy,
@@ -152,6 +152,15 @@ impl Socket {
         self.inner.send_msg(data, Dest::Connected, Ia(0), None, 0)
     }
 
+    /// Sends the data of several buffers to the connected destination as one packet. Returns the number of bytes
+    /// sent.
+    pub fn send_vectored(&mut self, data: &[IoSlice<'_>]) -> Result<usize> {
+        if self.inner.network().is_none() {
+            return Err(Error::NetworkUnknown);
+        }
+        self.inner.send_msg_vectored(data, Dest::Connected, Ia(0), None, 0)
+    }
+
     /// Sends data to a destination, on a path that is chosen automatically.
     pub fn send_to(&mut self, data: &[u8], addr: SocketAddr, ia: Ia) -> Result<usize> {
         self.inner.send_msg(data, Dest::Addr(addr), ia, None, 0)
@@ -163,7 +172,7 @@ impl Socket {
     }
 
     /// Sends the data of several buffers to a destination as one packet, on a path that is chosen automatically.
-    pub fn send_to_vectored(&mut self, data: &[std::io::IoSlice<'_>], addr: SocketAddr, ia: Ia) -> Result<usize> {
+    pub fn send_to_vectored(&mut self, data: &[IoSlice<'_>], addr: SocketAddr, ia: Ia) -> Result<usize> {
         self.inner.send_msg_vectored(data, Dest::Addr(addr), ia, None, 0)
     }
 
@@ -177,6 +186,12 @@ impl Socket {
     pub fn recv(&mut self, buf: &mut [u8]) -> Result<usize> {
         let mut bufs = [IoSliceMut::new(buf)];
         Ok(self.inner.recv_msg(&mut bufs, None, 0, None)?.len)
+    }
+
+    /// Receives a packet into several buffers, which are filled one after the other. Returns the number of bytes
+    /// received, which are at most the total length of the buffers; the rest of a longer packet is discarded.
+    pub fn recv_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        Ok(self.inner.recv_msg(bufs, None, 0, None)?.len)
     }
 
     /// Receives a packet like [`Socket::recv_from`], but stores the path it took in `path`, whose buffer is reused,
@@ -309,10 +324,114 @@ impl Socket {
         }
         self.inner.set_opt(level, name, value)
     }
+
+    /// Gets a socket option of the underlying system socket into `value`. Returns the length of the option value.
+    /// The debug option `SCION_SO_DEBUG` is answered by the library, see [`Socket::set_debug`].
+    pub fn get_opt(&self, level: i32, name: i32, value: &mut [u8]) -> Result<usize> {
+        if level == libc::SOL_SOCKET && name == SCION_SO_DEBUG {
+            let debug = (self.inner.debug() as i32).to_ne_bytes();
+            let len = value.len().min(debug.len());
+            value[..len].copy_from_slice(&debug[..len]);
+            return Ok(len);
+        }
+        self.inner.get_opt(level, name, value)
+    }
+
+    /// Allows or forbids sending to broadcast addresses (`SO_BROADCAST`).
+    pub fn set_broadcast(&mut self, broadcast: bool) -> Result<()> {
+        self.set_opt(libc::SOL_SOCKET, libc::SO_BROADCAST, &(broadcast as libc::c_int).to_ne_bytes())
+    }
+
+    /// Whether sending to broadcast addresses is allowed, see [`Socket::set_broadcast`].
+    pub fn broadcast(&self) -> Result<bool> {
+        Ok(self.get_int_opt(libc::SOL_SOCKET, libc::SO_BROADCAST)? != 0)
+    }
+
+    /// Takes the pending error of the underlying system socket (`SO_ERROR`), which clears it. `None` if there is no
+    /// pending error.
+    pub fn take_error(&self) -> Result<Option<std::io::Error>> {
+        let errno = self.get_int_opt(libc::SOL_SOCKET, libc::SO_ERROR)?;
+        Ok((errno != 0).then(|| std::io::Error::from_raw_os_error(errno)))
+    }
+
+    fn get_int_opt(&self, level: i32, name: i32) -> Result<libc::c_int> {
+        let mut value = [0u8; std::mem::size_of::<libc::c_int>()];
+        self.inner.get_opt(level, name, &mut value)?;
+        Ok(libc::c_int::from_ne_bytes(value))
+    }
 }
 
 impl From<Topology> for Network {
     fn from(topology: Topology) -> Network {
         Network::new(Arc::new(topology))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{IoSlice, IoSliceMut};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::data_plane::socket::test_fixture::{Fixture, loopback_addr};
+
+    fn bound_socket(f: &Fixture) -> Socket {
+        let mut socket = Socket::new(&f.network).unwrap();
+        socket.bind(loopback_addr(0)).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        socket
+    }
+
+    #[test]
+    fn vectored_round_trip_on_a_connected_socket() {
+        let f = Fixture::new();
+        let mut client = bound_socket(&f);
+        let mut server = bound_socket(&f);
+
+        let data = [IoSlice::new(b"Hello, "), IoSlice::new(b"SCION!")];
+        assert_eq!(client.send_vectored(&data).unwrap_err(), Error::NotConnected);
+        client.connect(server.local_addr().unwrap(), f.ia()).unwrap();
+        assert_eq!(client.send_vectored(&data).unwrap(), 13);
+
+        let (mut first, mut second, mut third) = ([0u8; 4], [0u8; 5], [0u8; 10]);
+        let mut bufs = [IoSliceMut::new(&mut first), IoSliceMut::new(&mut second), IoSliceMut::new(&mut third)];
+        assert_eq!(server.recv_vectored(&mut bufs).unwrap(), 13);
+        assert_eq!(&first, b"Hell");
+        assert_eq!(&second, b"o, SC");
+        assert_eq!(&third[..4], b"ION!");
+    }
+
+    #[test]
+    fn send_vectored_needs_a_network() {
+        let mut socket = Socket::networkless(AddrFamily::Inet).unwrap();
+        assert_eq!(socket.send_vectored(&[IoSlice::new(b"data")]).unwrap_err(), Error::NetworkUnknown);
+    }
+
+    #[test]
+    fn socket_options() {
+        let f = Fixture::new();
+        let mut socket = Socket::new(&f.network).unwrap();
+
+        assert!(!socket.broadcast().unwrap());
+        socket.set_broadcast(true).unwrap();
+        assert!(socket.broadcast().unwrap());
+        socket.set_broadcast(false).unwrap();
+        assert!(!socket.broadcast().unwrap());
+
+        assert!(socket.take_error().unwrap().is_none());
+
+        // The debug option is answered by the library
+        let mut value = [0u8; 4];
+        assert_eq!(socket.get_opt(libc::SOL_SOCKET, SCION_SO_DEBUG, &mut value).unwrap(), 4);
+        assert_eq!(i32::from_ne_bytes(value), 0);
+        socket.set_debug(true);
+        socket.get_opt(libc::SOL_SOCKET, SCION_SO_DEBUG, &mut value).unwrap();
+        assert_eq!(i32::from_ne_bytes(value), 1);
+
+        // The other options are the ones of the system socket
+        socket.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+        let mut timeout = [0u8; std::mem::size_of::<libc::timeval>()];
+        assert_eq!(socket.get_opt(libc::SOL_SOCKET, libc::SO_RCVTIMEO, &mut timeout).unwrap(), timeout.len());
+        assert_eq!(socket.get_opt(libc::SOL_SOCKET, 9999, &mut value).unwrap_err(), Error::SockOptInvalid);
     }
 }

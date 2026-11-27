@@ -16,7 +16,7 @@
 
 use std::cmp::Ordering;
 
-use crate::data_plane::path::Path;
+use crate::data_plane::path::{Path, PathType};
 
 /// An ordered collection of paths.
 ///
@@ -131,6 +131,49 @@ impl PathCollection {
     }
 }
 
+/// Formats the paths like `scion_path_collection_print`: one line per path, grouped by the number of hops, for
+/// example
+///
+/// ```text
+/// Available paths:
+/// 3 Hops:
+/// [0]:  Hops: [1-ff00:0:110 1>2 1-ff00:0:111 3>4 1-ff00:0:112] MTU: 1400
+/// ```
+///
+/// Every line ends with a newline. An empty collection is formatted as the empty string.
+impl std::fmt::Display for PathCollection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_empty() {
+            return Ok(());
+        }
+        writeln!(f, "Available paths:")?;
+        let mut length = 0;
+        for (i, path) in self.iter().enumerate() {
+            if path.path_type == PathType::Empty {
+                if i == 0 {
+                    writeln!(f, "0 Hops:")?;
+                }
+            } else {
+                if path.metadata.as_ref().is_none_or(|m| m.interfaces.is_empty()) {
+                    writeln!(
+                        f,
+                        "[{}]: Path priniting unavailable due to missing metadata.                     (IMPORTANT: deserialized paths can never be printed as the metadata is never present)",
+                        i
+                    )?;
+                    continue;
+                }
+                let current_length = path.num_hops();
+                if current_length > length {
+                    length = current_length;
+                    writeln!(f, "{} Hops:", length)?;
+                }
+            }
+            writeln!(f, "[{}]:  {}", i, path)?;
+        }
+        Ok(())
+    }
+}
+
 impl IntoIterator for PathCollection {
     type Item = Path;
     type IntoIter = std::vec::IntoIter<Path>;
@@ -174,7 +217,6 @@ fn merge_sort(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data_plane::path::PathType;
     use crate::ia::Ia;
 
     fn path(weight: u32) -> Path {
@@ -228,5 +270,30 @@ mod tests {
         assert!(c.is_empty());
         assert!(c.first().is_none());
         assert!(c.pop().is_none());
+    }
+
+    #[test]
+    fn display_groups_the_paths_by_hops() {
+        use crate::control_plane::path_metadata::{PathInterface, PathMetadata};
+
+        let mut c = PathCollection::new();
+        assert_eq!(c.to_string(), "");
+
+        let mut two_hops = path(0);
+        two_hops.metadata = Some(PathMetadata {
+            interfaces: vec![PathInterface { id: 1, ia: Ia(1) }, PathInterface { id: 2, ia: Ia(2) }],
+            mtu: 1500,
+            ..Default::default()
+        });
+        c.push(Path::empty(Ia(1)));
+        c.push(two_hops.clone());
+        c.push(two_hops);
+        c.push(path(0));
+        assert_eq!(
+            c.to_string(),
+            "Available paths:\n0 Hops:\n[0]:  Hops: Empty Path\n2 Hops:\n[1]:  Hops: [0-1 1>2 0-2] MTU: 1500\n\
+             [2]:  Hops: [0-1 1>2 0-2] MTU: 1500\n[3]: Path priniting unavailable due to missing metadata.\
+             \x20                    (IMPORTANT: deserialized paths can never be printed as the metadata is never present)\n"
+        );
     }
 }

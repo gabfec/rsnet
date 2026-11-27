@@ -715,7 +715,7 @@ impl Socket {
         if sent > 0 {
             if self.debug {
                 println!("Sending packet over the following path:");
-                print_path(path);
+                println!("{}", path);
                 println!();
             }
             if sent as usize != packet_len {
@@ -1178,28 +1178,6 @@ impl std::fmt::Debug for Socket {
             .field("is_bound", &self.is_bound)
             .field("is_connected", &self.is_connected)
             .finish()
-    }
-}
-
-/// Prints a path like `scion_path_print`.
-fn print_path(path: &Path) {
-    match (path.path_type, &path.metadata) {
-        (PathType::Empty, _) => println!("Hops: Empty Path"),
-        (PathType::Scion, Some(meta)) => {
-            let mut s = String::new();
-            let n = meta.interfaces.len();
-            if n > 0 {
-                s.push_str(&format!("{} {}>", meta.interfaces[0].ia, meta.interfaces[0].id));
-                for i in 0..n.saturating_sub(2) / 2 {
-                    let a = meta.interfaces[i * 2 + 1];
-                    let b = meta.interfaces[i * 2 + 2];
-                    s.push_str(&format!("{} {} {}>", a.id, a.ia, b.id));
-                }
-                s.push_str(&format!("{} {}", meta.interfaces[n - 1].id, meta.interfaces[n - 1].ia));
-            }
-            println!("Hops: [{}] MTU: {}", s, meta.mtu);
-        }
-        (PathType::Scion, None) => println!("Hops: unknown (no metadata)"),
     }
 }
 

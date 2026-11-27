@@ -7,4 +7,9 @@ cmake_minimum_required(VERSION 3.16)
 set(EXTRA_COMPONENT_DIRS $ENV{IDF_PATH}/examples/common_components/protocol_examples_common)
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+
+# The application (main/) is a Rust crate whose static library contains rsnet, so the component scion does not link
+# its own (see components/scion/CMakeLists.txt)
+idf_build_set_property(SCION_RUST_APP TRUE)
+
 project(embedded-scion)

@@ -1,0 +1,29 @@
+# The example application of the ESP32 firmware: a static library with app_main() that uses the Rust API of rsnet. The
+# component scion builds it for the chip, see CMakeLists.txt and ../components/scion/project_include.cmake.
+[package]
+name = "embedded-scion"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+rsnet = { path = "../.." }
+
+[features]
+# CONFIG_CSNET_QUIC: run the QUIC client example instead of the UDP example
+quic = ["rsnet/quic"]
+# CONFIG_CSNET_QUIC_DEBUG: print the QUIC packet log
+quic-debug = ["quic"]
+
+# The firmware is its own workspace, not a member of the one of rsnet
+[workspace]
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1

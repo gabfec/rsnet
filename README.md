@@ -4,11 +4,11 @@ rsnet is a Rust implementation of [csnet](../csnet), the C application programmi
 [SCION](https://docs.scion.org/en/latest/overview.html) network. It offers two APIs:
 
 - **The csnet C API, unchanged.** The headers in `include/scion/` are the csnet headers, and the library is built as
-  `libscion.a` (and `libscion.so`), so applications written in C link against it exactly as against csnet. The C
-  examples (`examples/`), the command line tools (`cmd/`) and the end-to-end tests (`tests/e2e/`) are the csnet C
-  programs, unmodified.
+  `libscion.a` (and `libscion.so`), so applications written in C link against it exactly as against csnet. The
+  command line tools (`cmd/`) and the end-to-end tests (`tests/e2e/`) are the csnet C programs, unmodified.
 - **A Rust API** (`scion::api`) for applications written in Rust, with a BSD-socket-like `Socket`, path selection
-  policies and selectors, SCMP error handling and packet timestamps. See `examples/udp.rs`.
+  policies and selectors, SCMP error handling and packet timestamps, and a QUIC client (`scion::quic`). The examples
+  (`examples/`) are the csnet examples written in Rust against this API, see [examples/README.md](./examples/README.md).
 
 The library itself, including its unit tests, is written in Rust. See [DESIGN.md](./DESIGN.md) for how the code is
 organized and how it relates to csnet.
@@ -30,7 +30,8 @@ Same as csnet:
 ## Requirements
 
 - a Rust toolchain (edition 2024, Rust 1.85 or newer), see <https://rustup.rs>
-- for the C examples, command line tools and e2e tests: CMake 3.22 or newer and a C compiler
+- for the CMake build (the library for C programs, the command line tools and the e2e tests): CMake 3.22 or newer
+  and a C compiler
 
 Unlike csnet, the library has no native dependencies to fetch and build (HTTP/2, protobuf, DNS, the X.509 and CMS
 parsing of the PKI, QUIC and TLS are Rust crates or Rust code, see `Cargo.toml`). Only the C tests of the QUIC library
@@ -44,21 +45,23 @@ build dependencies of their own: their test server is the one of csnet, with ngt
 cargo build --release     # target/release/libscion.a, libscion.so and the rlib
 cargo build --release --features quic   # with the QUIC library of scion/scion_quic.h
 cargo test                # the unit tests
-cargo run --example udp   # a Rust example, see examples/udp.rs
+cargo build --examples    # the examples, see examples/README.md
+cargo run --example udp   # run one of them
 ```
 
-### With CMake (library, C examples, command line tools)
+### With CMake (library, command line tools)
 
 ```bash
-cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_LIB=ON -DBUILD_CMD=ON -DBUILD_EXAMPLES=ON -DBUILD_TESTS=OFF -B build-release
+cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_LIB=ON -DBUILD_CMD=ON -DBUILD_TESTS=OFF -B build-release
 cmake --build build-release
 ```
 
-The options are the ones of csnet (`BUILD_LIB`, `BUILD_CMD`, `BUILD_EXAMPLES`, `BUILD_TESTS`, `BUILD_QUIC`,
-`BUILD_BENCHMARKS`, without `BUILD_DOCS` and `SCION_QUIC_TLS`). CMake calls `cargo build` and exposes the result as the
-imported target `scion`, so that `target_link_libraries(my_app PRIVATE scion)` works as it does for csnet. With
-`BUILD_QUIC`, the library is built with the feature `quic` and the target `scion_quic` links it: one static library
-can hold the Rust standard library only once, so `scion_quic` is part of `libscion.a` instead of a library of its own.
+The options are the ones of csnet (`BUILD_LIB`, `BUILD_CMD`, `BUILD_TESTS`, `BUILD_QUIC`, `BUILD_BENCHMARKS`), without
+`BUILD_DOCS` and `SCION_QUIC_TLS`, and without `BUILD_EXAMPLES`: the examples are Rust programs that cargo builds.
+CMake calls `cargo build` and exposes the result as the imported target `scion`, so that
+`target_link_libraries(my_app PRIVATE scion)` works as it does for csnet. With `BUILD_QUIC`, the library is built
+with the feature `quic` and the target `scion_quic` links it: one static library can hold the Rust standard library
+only once, so `scion_quic` is part of `libscion.a` instead of a library of its own.
 
 To install the library and the headers:
 
@@ -90,7 +93,7 @@ The end-to-end tests (C programs against the local SCION network, see above) run
 network is running:
 
 ```bash
-cmake -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTS=ON -DBUILD_EXAMPLES=ON -B build-debug
+cmake -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTS=ON -B build-debug
 cmake --build build-debug
 sudo ctest --extra-verbose --output-on-failure --test-dir build-debug            # everything
 sudo ctest --extra-verbose --output-on-failure -L unit --test-dir build-debug    # only the unit tests

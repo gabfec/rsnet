@@ -12,38 +12,56 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Sends a UDP packet over SCION and waits for the answer. The Rust version of `udp.c`.
+//! Sends a UDP packet over SCION and waits for the answer.
 //!
-//! Run with `cargo run --example udp [topology file]`. Needs a running local SCION network, see the README.
+//! Run with `cargo run --example udp [topology file]`. Needs a running local SCION network and
+//! `scripts/run-testserver.sh`, see `examples/README.md`.
 
+use std::net::SocketAddr;
 use std::process::ExitCode;
-use std::sync::Arc;
 
-use scion::api::{Ia, Network, Socket, Topology};
+use scion::api::{Error, Ia, Network, Socket, Topology};
 
-fn run() -> scion::api::Result<()> {
+const DST_ADDR: &str = "[fd00:f00d:cafe::7f00:55]:31000";
+const DST_IA: Ia = Ia::new(2, 0xff00_0000_0222); // 2-ff00:0:222
+
+/// The topology of the local AS: `topology/topology.json`, or the default topology of the repository if there is none.
+fn default_topology_path() -> &'static str {
+    let custom = concat!(env!("CARGO_MANIFEST_DIR"), "/topology/topology.json");
+    if std::path::Path::new(custom).exists() {
+        custom
+    } else {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/topology/topology.default.json")
+    }
+}
+
+/// Describes a failed step of the example.
+fn failed(what: &'static str) -> impl FnOnce(Error) -> String {
+    move |e| format!("{what} failed with error code: {} ({e})", e.code())
+}
+
+fn run() -> Result<(), String> {
     println!("\nHello SCION on Linux\n");
 
-    let topology_path = std::env::args().nth(1).unwrap_or_else(|| "../topology/topology.json".to_string());
-    let topology = Arc::new(Topology::from_file(&topology_path)?);
-    let network = Network::new(topology);
+    let topology_path = std::env::args().nth(1).unwrap_or_else(|| default_topology_path().to_string());
+    let topology = Topology::from_file(&topology_path).map_err(failed("Topology init"))?;
+    let network = Network::from(topology);
 
-    let src_addr = "127.0.0.100:0".parse().unwrap();
-    let dst_addr = "[fd00:f00d:cafe::7f00:55]:31000".parse().unwrap();
-    let dst_ia = Ia::parse("2-ff00:0:222")?;
+    let src_addr: SocketAddr = "127.0.0.100:0".parse().unwrap();
+    let dst_addr: SocketAddr = DST_ADDR.parse().unwrap();
 
-    let mut socket = Socket::new(&network)?;
-    socket.bind(src_addr)?;
-    socket.connect(dst_addr, dst_ia)?;
+    let mut socket = Socket::new(&network).map_err(failed("Socket setup"))?;
+    socket.bind(src_addr).map_err(failed("Socket bind"))?;
+    socket.connect(dst_addr, DST_IA).map_err(failed("Socket connect"))?;
 
     // ### Send and Receive ###
-    let tx = b"Hello, Scion! (from Linux)";
-    let sent = socket.send(tx)?;
-    println!("[Sent {} bytes]: \"{}\"", sent, String::from_utf8_lossy(tx));
+    let tx = "Hello, Scion! (from Linux)";
+    let sent = socket.send(tx.as_bytes()).map_err(failed("Send"))?;
+    println!("[Sent {sent} bytes]: \"{tx}\"");
 
     let mut rx = [0u8; 200];
-    let received = socket.recv(&mut rx)?;
-    println!("[Received {} bytes]: \"{}\"", received, String::from_utf8_lossy(&rx[..received]));
+    let received = socket.recv(&mut rx).map_err(failed("Receive"))?;
+    println!("[Received {received} bytes]: \"{}\"", String::from_utf8_lossy(&rx[..received]));
 
     println!("\nDone.");
     Ok(())
@@ -52,8 +70,8 @@ fn run() -> scion::api::Result<()> {
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            println!("ERROR: {} (error code: {})", e, e.code());
+        Err(message) => {
+            println!("ERROR: {message}");
             ExitCode::FAILURE
         }
     }

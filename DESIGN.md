@@ -4,8 +4,12 @@ rsnet is a Rust port of `../csnet`. Rules:
 
 * The **C API is unchanged**: the headers in `include/scion/*.h` are copied verbatim from csnet and the Rust library
   (`libscion.a`, crate-type staticlib/cdylib/rlib) exports exactly those symbols from `src/ffi/*`. All `#[repr(C)]`
-  structs must match the headers bit for bit. Examples (`examples/*.c`), the command line tools (`cmd/*.c`) and the e2e
-  tests (`tests/e2e/*.c`) stay in C and are built by CMake against the Rust library.
+  structs must match the headers bit for bit. The command line tools (`cmd/*.c`) and the e2e tests (`tests/e2e/*.c`)
+  stay in C and are built by CMake against the Rust library.
+* The examples (`examples/*.rs`) are cargo examples written against the Rust API (`scion::api`, `scion::quic`), never
+  against `src/ffi`. If an example needs something the Rust API lacks, it is added to the Rust API. They show the same
+  behaviour and print the same output as the C examples of csnet. (`examples/simple_quic_client.{c,h}` stay because
+  the ESP32 firmware compiles them, see `esp32/main/CMakeLists.txt`.)
 * The library itself is idiomatic Rust (`Result<T, Error>`, `Vec`, `HashMap`, `Arc`, traits, no `unsafe` outside of
   `src/ffi`, `src/util/sockaddr.rs`, `src/data_plane/{socket,timestamp,underlay}.rs`). `src/api` is the Rust API for Rust
   applications (thin, documented, re-exports + convenience).
@@ -26,7 +30,7 @@ src/control_plane/{topology,network,path_metadata}.rs     type definitions (done
 src/control_plane/{grpc,proto,segment,path_fetch,bootstrapper}.rs; topology file parsing; ffi/{topology,network,bootstrap}.rs   NET
 src/control_plane/{graph,policy}.rs; path_metadata collect/print; ffi/{path,policy}.rs   PATHS
 src/data_plane/{udp,scmp,selector,underlay}.rs; ffi/{scmp,selector}.rs; Path/PathCollection SCMP methods   LEAF
-src/data_plane/{socket,timestamp}.rs; ffi/{socket,timestamp}.rs; src/api/*; examples/udp.rs   SOCKET
+src/data_plane/{socket,timestamp}.rs; ffi/{socket,timestamp}.rs; src/api/*; examples/*.rs   SOCKET
 tests for the foundation modules                           FOUNDATION-TESTS
 ```
 

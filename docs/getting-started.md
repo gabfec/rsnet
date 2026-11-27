@@ -1,8 +1,9 @@
 # Getting Started
 
 This guide will help you get started using the rsnet library in your C application. You can either follow this
-step-by-step walkthrough or refer to the example programs in the `./examples` directory. The complete API documentation
-is available [here](https://scionproto-contrib.github.io/csnet/scion_8h.html).
+step-by-step walkthrough or refer to the C programs in `./cmd` and `./tests/e2e`. (The example programs in
+`./examples` show the same with the Rust API, see [examples/README.md](../examples/README.md).) The complete API
+documentation is available [here](https://scionproto-contrib.github.io/csnet/scion_8h.html).
 
 In this guide, we will show how to connect to the **locally running** test network in `./network/scion-testnet` that you
 should have already set up. In case you want to connect to a different SCION network, you have to provide your own

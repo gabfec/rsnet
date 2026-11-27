@@ -24,9 +24,10 @@ The library is not built with QUIC by default:
 
 ```bash
 cargo build --release --features quic
-# or with CMake, for the C example:
-cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_QUIC=ON -DBUILD_EXAMPLES=ON -B build-release
-cmake --build build-release --target simple_quic_client
+cargo run --features quic --example simple_quic_client   # the example client, see examples/simple_quic_client.rs
+# or with CMake, for C programs (target scion_quic):
+cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_QUIC=ON -B build-release
+cmake --build build-release
 ```
 
 With CMake, `BUILD_QUIC` builds the library with the feature `quic` and creates the target `scion_quic`, which links
@@ -68,7 +69,8 @@ scion_quic_close(conn);
 
 The library has no event loop of its own: `scion_quic_wait()` covers simple programs, and `scion_quic_getfd()`,
 `scion_quic_timeout()` and `scion_quic_process()` integrate a connection into an existing loop (`poll`, libev,
-FreeRTOS tasks). See `examples/simple_quic_client.c`, which runs on Linux and on the ESP32.
+FreeRTOS tasks). From Rust, the same client is `scion::quic::Connection`; see `examples/simple_quic_client.rs`. The C
+client of the ESP32 firmware is `examples/simple_quic_client.c`.
 
 Design:
 

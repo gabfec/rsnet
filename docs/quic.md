@@ -24,7 +24,7 @@ The library is not built with QUIC by default:
 
 ```bash
 cargo build --release --features quic
-cargo run --features quic --example simple_quic_client   # the example client, see examples/simple_quic_client.rs
+cargo run --features quic --example simple_quic_client   # the example client, see examples/simple_quic_client/
 # or with CMake, for C programs (target scion_quic):
 cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_QUIC=ON -B build-release
 cmake --build build-release
@@ -34,7 +34,7 @@ With CMake, `BUILD_QUIC` builds the library with the feature `quic` and creates 
 `scion`. The QUIC client is part of `libscion.a`: a C program that has one Rust static library can have only one.
 
 On the ESP32, enable `SCION QUIC` → `Build the QUIC library` in `idf.py menuconfig` (`CONFIG_CSNET_QUIC`), see
-[esp32/README.md](../esp32/README.md).
+[esp32/README.md](../esp32/README.md). The firmware of `esp32/` then runs the Rust example client.
 
 Other ESP-IDF projects use the library through the components `scion` (csnet) and `scion_quic`:
 
@@ -69,8 +69,8 @@ scion_quic_close(conn);
 
 The library has no event loop of its own: `scion_quic_wait()` covers simple programs, and `scion_quic_getfd()`,
 `scion_quic_timeout()` and `scion_quic_process()` integrate a connection into an existing loop (`poll`, libev,
-FreeRTOS tasks). From Rust, the same client is `scion::quic::Connection`; see `examples/simple_quic_client.rs`. The C
-client of the ESP32 firmware is `examples/simple_quic_client.c`.
+FreeRTOS tasks). From Rust, the same client is `scion::quic::Connection`; see `examples/simple_quic_client/`, whose
+client the ESP32 firmware (`esp32/main`) runs as well.
 
 Design:
 

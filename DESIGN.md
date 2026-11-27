@@ -8,8 +8,9 @@ rsnet is a Rust port of `../csnet`. Rules:
   stay in C and are built by CMake against the Rust library.
 * The examples (`examples/*.rs`) are cargo examples written against the Rust API (`scion::api`, `scion::quic`), never
   against `src/ffi`. If an example needs something the Rust API lacks, it is added to the Rust API. They show the same
-  behaviour and print the same output as the C examples of csnet. (`examples/simple_quic_client.{c,h}` stay because
-  the ESP32 firmware compiles them, see `esp32/main/CMakeLists.txt`.)
+  behaviour and print the same output as the C examples of csnet. The ESP32 firmware (`esp32/main`) is a Rust crate
+  on the same Rust API, which shares the QUIC client of `examples/simple_quic_client/client.rs`; only the ESP-IDF
+  itself is called through `extern "C"` (see `esp32/README.md`).
 * The library itself is idiomatic Rust (`Result<T, Error>`, `Vec`, `HashMap`, `Arc`, traits, no `unsafe` outside of
   `src/ffi`, `src/util/sockaddr.rs`, `src/data_plane/{socket,timestamp,underlay}.rs`). `src/api` is the Rust API for Rust
   applications (thin, documented, re-exports + convenience).

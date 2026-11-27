@@ -28,7 +28,8 @@ The following examples are available:
 - `simple_quic_client`: Shows how to use the QUIC library (`scion::quic`, see [docs/quic.md](../docs/quic.md)): sends
   a message on a QUIC stream and prints the answer. Requires the cargo feature `quic`
   (`cargo run --features quic --example simple_quic_client -- [-t topology.json] [-c ca.pem] [-s server_name] [-d]`)
-  and a running `scripts/run-quic-server.sh`.
+  and a running `scripts/run-quic-server.sh`. The client itself is in `simple_quic_client/client.rs`, which the ESP32
+  firmware runs too (see [esp32/README.md](../esp32/README.md)).
 
 - `scmp_error`: Shows how to catch and decode SCMP errors when sending packets. Requires a running
   `scmp_error_generator` example.
@@ -48,9 +49,5 @@ The following examples are available:
   interface (`cargo run --example timestamps -- eth0`) to try hardware timestamps.
 
 - `features`: Showcases some additional features of the library. Requires a running `scripts/run-testserver.sh`.
-
-`simple_quic_client.c` and `simple_quic_client.h` are not a Linux example: they are the C QUIC client of the ESP32
-firmware (`esp32/main/main.c`, see [esp32/README.md](../esp32/README.md)), which compiles them from here. On Linux, use
-the Rust example `simple_quic_client`.
 
 The C API (`include/scion/`) is shown by the command line tools in `cmd/` and the end-to-end tests in `tests/e2e/`.

@@ -26,6 +26,7 @@ use crate::control_plane::network::Network;
 use crate::control_plane::path_fetch;
 use crate::control_plane::policy::{LeastHops, PathPolicy};
 use crate::control_plane::topology::INTERFACE_ANY;
+use crate::data_plane::checksum::Checksum;
 use crate::data_plane::packet::{ADDR_TYPE_T4IP, ADDR_TYPE_T16IP, MAX_CMN_ADDR_HDR_LEN, MAX_HDR_LEN, Packet};
 use crate::data_plane::path::{Path, PathType};
 use crate::data_plane::path_cache::PathCache;
@@ -647,6 +648,12 @@ impl Socket {
                 let udp = Udp { src_port: src.port(), dst_port: dst.port(), data_length: data_len as u16, data: &[] };
                 let n = udp.serialize(&mut udp_hdr)?;
                 packet.payload_len = udp.len() as u16;
+
+                let mut checksum = Checksum::new(&packet, u32::from(packet.payload_len), Proto::Udp as u8);
+                checksum.add(&udp_hdr[..n]);
+                checksum.add_iov(data, data_len);
+                udp_hdr[6..8].copy_from_slice(&checksum.finish().to_be_bytes());
+
                 iov[iov_len].write(libc::iovec { iov_base: udp_hdr.as_mut_ptr() as *mut libc::c_void, iov_len: n });
                 iov_len += 1;
             }
@@ -871,6 +878,17 @@ impl Socket {
             data_len = announced_payload_len;
         } else {
             return None;
+        }
+
+        // The checksum of a UDP message covers the whole message, so it is only verified if the message fit in the
+        // buffers. The message starts in the head buffer and continues at the start of the buffers of the caller.
+        if !truncated && packet.next_hdr == Proto::Udp as u8 {
+            let mut checksum = Checksum::new(&packet, u32::from(packet.payload_len), packet.next_hdr);
+            checksum.add(head_payload);
+            checksum.add_iov(bufs, payload_len - head_payload_len);
+            if checksum.finish() != 0 {
+                return None;
+            }
         }
 
         // Determine sender address

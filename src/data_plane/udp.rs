@@ -54,7 +54,7 @@ impl Udp<'_> {
         buf[0..2].copy_from_slice(&self.src_port.to_be_bytes());
         buf[2..4].copy_from_slice(&self.dst_port.to_be_bytes());
         buf[4..6].copy_from_slice(&(self.len() as u16).to_be_bytes());
-        // TODO calculate checksum
+        // The socket sets the checksum, which covers the SCION header and the data
         buf[6..8].copy_from_slice(&0u16.to_be_bytes());
         Ok(UDP_HDR_LEN)
     }

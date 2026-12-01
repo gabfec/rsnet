@@ -859,6 +859,35 @@ fn inject_packet(to: SocketAddr, packet: &[u8]) {
     assert_eq!(socket.send_to(packet, to).unwrap(), packet.len());
 }
 
+// Receives a raw packet from the underlying socket of a SCION socket.
+fn recv_raw(sock: &Socket, packet: &mut [u8]) -> usize {
+    // SAFETY: packet is a valid buffer of its length.
+    let length = unsafe { libc::recv(sock.fd, packet.as_mut_ptr() as *mut libc::c_void, packet.len(), 0) };
+    assert!(length >= 0);
+    length as usize
+}
+
+// Adds the message of a raw packet, with its checksum, to the checksum. The result is 0 if the checksum is correct.
+fn verify_checksum(buf: &[u8]) -> u16 {
+    let packet = Packet::deserialize(buf).unwrap();
+    assert_eq!(buf.len(), packet.len());
+    let mut checksum = Checksum::new(&packet, u32::from(packet.payload_len), packet.next_hdr);
+    checksum.add(packet.payload);
+    checksum.finish()
+}
+
+// Sets the checksum of a raw packet that a test changed, so that only the change makes it invalid.
+fn refresh_checksum(buf: &mut [u8]) {
+    let packet = Packet::deserialize(buf).unwrap();
+    let offset = packet.hdr_len() + if packet.next_hdr == Proto::Udp as u8 { 6 } else { 2 };
+    buf[offset..offset + 2].fill(0);
+    let packet = Packet::deserialize(buf).unwrap();
+    let mut checksum = Checksum::new(&packet, u32::from(packet.payload_len), packet.next_hdr);
+    checksum.add(packet.payload);
+    let value = checksum.finish();
+    buf[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
+}
+
 #[test]
 fn test_socket_connected_ignores_other_ases() {
     let f = Fixture::new();
@@ -873,12 +902,12 @@ fn test_socket_connected_ignores_other_ases() {
     // Capture a valid packet so that only the source IA differs in the rejected packet.
     assert_eq!(send_to(&mut peer, b"peer", receiver_addr, local_ia).unwrap(), 4);
     let mut packet = [0u8; 128];
-    // SAFETY: packet is a valid buffer.
-    let length = unsafe { libc::recv(receiver.fd, packet.as_mut_ptr() as *mut libc::c_void, packet.len(), 0) };
-    assert!(length >= WELL_FORMED_HDR_LEN as isize);
+    let length = recv_raw(&receiver, &mut packet);
+    assert!(length >= WELL_FORMED_HDR_LEN);
     let src_ia_offset = crate::data_plane::packet::CMN_HDR_LEN + crate::ia::IA_BYTES;
     packet[src_ia_offset..src_ia_offset + 8].copy_from_slice(&(local_ia.0 + 1).to_be_bytes());
-    inject_packet(receiver_addr, &packet[..length as usize]);
+    refresh_checksum(&mut packet[..length]);
+    inject_packet(receiver_addr, &packet[..length]);
 
     assert_eq!(send_to(&mut peer, b"peer", receiver_addr, local_ia).unwrap(), 4);
     let mut buf = [0u8; 16];
@@ -968,6 +997,82 @@ fn test_socket_receive_skips_malformed_packets() {
     assert_eq!(send_to(&mut sender, b"ok", receiver_addr, f.ia()).unwrap(), 2);
     assert_eq!(recv_ok(&mut receiver, &mut buf).len, 2);
     assert_eq!(&buf[..2], b"ok");
+}
+
+// Captures a packet from a sender to a receiver at the underlying socket of the receiver.
+fn capture_packet(sender: &mut Socket, receiver: &Socket, data: &[u8], dst_ia: Ia, packet: &mut [u8]) -> usize {
+    assert_eq!(send_to(sender, data, bound_address(receiver), dst_ia).unwrap(), data.len());
+    let length = recv_raw(receiver, packet);
+    assert!(length >= WELL_FORMED_HDR_LEN);
+    length
+}
+
+// Injects changed packets, then sends a valid one, which is the only one that is received.
+fn assert_only_valid_packet_received(sender: &mut Socket, receiver: &mut Socket, local_ia: Ia) {
+    assert_eq!(send_to(sender, b"ok", bound_address(receiver), local_ia).unwrap(), 2);
+    let mut buf = [0u8; 16];
+    assert_eq!(recv_ok(receiver, &mut buf).len, 2);
+    assert_eq!(&buf[..2], b"ok");
+    assert_eq!(recv(receiver, &mut buf, libc::MSG_DONTWAIT).unwrap_err(), Error::WouldBlock);
+}
+
+#[test]
+fn test_socket_udp_checksum_is_sent() {
+    let f = Fixture::new();
+    let mut sender = f.bound_udp();
+    let mut receiver = f.bound_udp();
+    set_receive_timeout(&mut receiver, 1000);
+
+    // Odd and even lengths
+    for data in [&b""[..], b"a", b"hello", b"hello!"] {
+        let mut packet = [0u8; 128];
+        let length = capture_packet(&mut sender, &receiver, data, f.ia(), &mut packet);
+        assert_eq!(verify_checksum(&packet[..length]), 0);
+    }
+}
+
+#[test]
+fn test_socket_udp_checksum_of_several_buffers() {
+    let f = Fixture::new();
+    let mut sender = f.udp();
+    let mut receiver = f.bound_udp();
+    let receiver_addr = bound_address(&receiver);
+    set_receive_timeout(&mut receiver, 1000);
+
+    let bufs = [IoSlice::new(b"hel"), IoSlice::new(b"lo!")];
+    assert_eq!(sender.send_msg_vectored(&bufs, Dest::Addr(receiver_addr), f.ia(), None, 0).unwrap(), 6);
+
+    let mut packet = [0u8; 128];
+    let length = recv_raw(&receiver, &mut packet);
+    assert!(length > 0);
+    assert_eq!(verify_checksum(&packet[..length]), 0);
+}
+
+#[test]
+fn test_socket_ignores_wrong_checksums() {
+    let f = Fixture::new();
+    let mut sender = f.bound_udp();
+    let mut receiver = f.bound_udp();
+    let receiver_addr = bound_address(&receiver);
+    let local_ia = f.ia();
+    set_receive_timeout(&mut receiver, 1000);
+
+    let mut packet = [0u8; 128];
+    let length = capture_packet(&mut sender, &receiver, b"data", local_ia, &mut packet);
+    let packet = &packet[..length];
+
+    // A changed byte of the data
+    let mut changed = packet.to_vec();
+    changed[length - 1] ^= 0x01;
+    inject_packet(receiver_addr, &changed);
+
+    // No checksum, as earlier versions sent. It is in the UDP header, before the 4 bytes of data.
+    let mut changed = packet.to_vec();
+    let offset = length - 4 - UDP_HDR_LEN + 6;
+    changed[offset..offset + 2].fill(0);
+    inject_packet(receiver_addr, &changed);
+
+    assert_only_valid_packet_received(&mut sender, &mut receiver, local_ia);
 }
 
 #[derive(Default)]

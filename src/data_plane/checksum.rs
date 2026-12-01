@@ -60,9 +60,20 @@ impl Checksum {
     /// Adds a part of the message to the checksum.
     pub fn add(&mut self, buf: &[u8]) {
         // The sum does not depend on the byte order (RFC 1071, section 2), so the words are added in the byte order
-        // of the host, 8 bytes at a time, and the folded sum is converted once
-        let mut sum = 0u64;
-        let mut chunks = buf.chunks_exact(8);
+        // of the host, 8 bytes at a time, and the folded sum is converted once. Four independent sums of 32 bytes let
+        // the processor add in parallel. The two halves of the 8 bytes are added as 32-bit words, so a sum grows by
+        // less than 2^33 per round and cannot overflow (that would take 2^31 rounds, 64 GiB).
+        let mut sums = [0u64; 4];
+        let mut blocks = buf.chunks_exact(32);
+        for block in &mut blocks {
+            for (sum, chunk) in sums.iter_mut().zip(block.chunks_exact(8)) {
+                let words = u64::from_ne_bytes(chunk.try_into().unwrap());
+                *sum += (words & 0xffff_ffff) + (words >> 32);
+            }
+        }
+
+        let mut sum: u64 = sums.iter().sum();
+        let mut chunks = blocks.remainder().chunks_exact(8);
         for chunk in &mut chunks {
             let words = u64::from_ne_bytes(chunk.try_into().unwrap());
             sum += (words & 0xffff_ffff) + (words >> 32);
@@ -235,6 +246,27 @@ pub(crate) mod tests {
 
         let mut checksum = Checksum::new(&packet, u32::from(packet.payload_len), packet.next_hdr);
         checksum.add_iov(&[&message[..]], usize::from(packet.payload_len));
+        assert_eq!(checksum.finish(), 0);
+    }
+
+    // A long part is added 32 bytes at a time, which gives the same sum as adding it byte by byte.
+    #[test]
+    fn checksum_long_part() {
+        let packet = Packet::deserialize(&UDP_IPV4_PACKET).unwrap();
+        let message: Vec<u8> = (0..1401u32).map(|i| (i * 167 + 13) as u8).collect();
+        for len in [31, 32, 33, 64, 1400, 1401] {
+            let mut whole = Checksum::new(&packet, len as u32, packet.next_hdr);
+            whole.add(&message[..len]);
+            let mut bytes = Checksum::new(&packet, len as u32, packet.next_hdr);
+            for byte in message[..len].chunks(1) {
+                bytes.add(byte);
+            }
+            assert_eq!(whole.finish(), bytes.finish(), "length {len}");
+        }
+
+        let ones = [0xffu8; 1400];
+        let mut checksum = Checksum::default();
+        checksum.add(&ones);
         assert_eq!(checksum.finish(), 0);
     }
 }

@@ -56,8 +56,9 @@ cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_LIB=ON -DBUILD_CMD=ON -DBUILD_TESTS=OFF
 cmake --build build-release
 ```
 
-The options are the ones of csnet (`BUILD_LIB`, `BUILD_CMD`, `BUILD_TESTS`, `BUILD_QUIC`, `BUILD_BENCHMARKS`), without
-`BUILD_DOCS` and `SCION_QUIC_TLS`, and without `BUILD_EXAMPLES`: the examples are Rust programs that cargo builds.
+The options are the ones of csnet (`BUILD_LIB`, `BUILD_CMD`, `BUILD_TESTS`, `BUILD_QUIC`), without `BUILD_DOCS` and
+`SCION_QUIC_TLS`, without `BUILD_EXAMPLES` (the examples are Rust programs that cargo builds) and without
+`BUILD_BENCHMARKS` (the benchmarks are cargo benches, see below).
 CMake calls `cargo build` and exposes the result as the imported target `scion`, so that
 `target_link_libraries(my_app PRIVATE scion)` works as it does for csnet. With `BUILD_QUIC`, the library is built
 with the feature `quic` and the target `scion_quic` links it: one static library can hold the Rust standard library
@@ -102,20 +103,23 @@ sudo ctest --extra-verbose --output-on-failure -L e2e --test-dir build-debug    
 
 ### Running the Benchmarks
 
-The benchmarks are the ones of csnet (`benchmarks/bench_socket.cc`, [Google Benchmark](https://github.com/google/benchmark),
-C++), built against the Rust library. Build them in Release mode:
+The benchmarks are the ones of csnet (`benchmarks/bench_socket.cc`), written with
+[criterion](https://github.com/bheisler/criterion.rs) as cargo benches against the Rust API (`benches/socket.rs`):
+`scion_send_recv` and `udp_send_recv` send and receive packets of 64, 512 and 1400 bytes over loopback, the second
+with plain UDP sockets. They need no SCION network:
 
 ```bash
-cmake -DCMAKE_BUILD_TYPE=Release -DBUILD_BENCHMARKS=ON -B build-bench
-cmake --build build-bench --target benchmarks
-ctest --extra-verbose -L benchmark --test-dir build-bench
+cargo bench                        # all of them, in the release profile
+cargo bench -- scion_send_recv     # those whose name matches a regular expression
+taskset -c 3 cargo bench           # pinned to one core, for steadier results
 ```
 
-`build-bench/benchmarks/benchmarks` takes the options of Google Benchmark, e.g. `--benchmark_filter=<regex>`.
+criterion compares each run with the previous one and writes reports to `target/criterion`.
 
 ## Differences to csnet
 
 - ESP32: see [esp32/README.md](./esp32/README.md).
+- Benchmarks: criterion (`cargo bench`) instead of Google Benchmark, see above.
 - QUIC: the client is quinn-proto with rustls instead of ngtcp2 with picotls or quictls, see [docs/quic.md](./docs/quic.md).
 - PKI: the certificates and TRCs are parsed by the library (a small DER reader) and verified with the RustCrypto
   crates instead of mbedTLS. The rules of the PKI are the ones of csnet.

@@ -7,7 +7,6 @@ option(BUILD_LIB "build the Rust library" ON)
 option(BUILD_CMD "build command line tools" ON)
 option(BUILD_TESTS "build tests (the Rust unit tests and the C end-to-end tests)" OFF)
 option(BUILD_QUIC "build the QUIC library scion_quic (the cargo feature quic of the library)" OFF)
-option(BUILD_BENCHMARKS "build the benchmarks (needs a C++ compiler)" OFF)
 
 # Copy topology file
 if (EXISTS "${CMAKE_SOURCE_DIR}/topology/topology.json")
@@ -37,7 +36,7 @@ endif ()
 # ---------------------------------------------------------------------------------------------------------------------
 # The library: built by cargo, imported as the CMake target `scion`, exactly like csnet's `scion` target.
 # ---------------------------------------------------------------------------------------------------------------------
-if (BUILD_LIB OR BUILD_CMD OR BUILD_TESTS OR BUILD_BENCHMARKS)
+if (BUILD_LIB OR BUILD_CMD OR BUILD_TESTS)
     find_program(CARGO cargo REQUIRED)
     find_package(Threads REQUIRED)
 
@@ -109,8 +108,4 @@ if (BUILD_TESTING)
 
     add_subdirectory(tests/unit)
     add_subdirectory(tests/e2e)
-endif ()
-
-if (BUILD_BENCHMARKS)
-    add_subdirectory(benchmarks)
 endif ()

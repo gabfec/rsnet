@@ -109,7 +109,6 @@ src/data_plane/path_cache.rs                         the paths of the destinatio
 src/quic/{mod,crypto,session}.rs, ffi/quic.rs        scion_quic (feature `quic`): quinn-proto + rustls with a
                                                      RustCrypto provider
 tests/unit/quic, tests/unit/data_plane/socket_fixture.c   the C QUIC tests of csnet, run against the Rust client
-benchmarks/                                          the benchmarks of csnet (C++, Google Benchmark)
 ```
 
 ## Additions after the sync with csnet 0c3d185
@@ -117,6 +116,8 @@ benchmarks/                                          the benchmarks of csnet (C+
 ```
 src/data_plane/checksum.rs                           the checksum of UDP and SCMP messages, which the socket sets
                                                      and verifies
+benches/socket.rs                                    the benchmarks of csnet, as criterion benches (`cargo bench`),
+                                                     with the topology benchmarks/topology.json
 ```
 
 Sending and receiving do not allocate memory, as in csnet: the SCION header is serialized on the stack and sent with

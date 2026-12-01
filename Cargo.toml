@@ -41,10 +41,19 @@ rand_core = { version = "0.6", features = ["getrandom"], optional = true }
 quic = ["dep:quinn-proto", "dep:rustls", "dep:aes-gcm", "dep:chacha20poly1305", "dep:aes", "dep:chacha20", "dep:hmac",
     "dep:rand_core", "p256/ecdh"]
 
+[dev-dependencies]
+# The benchmarks (benches/), run with `cargo bench`
+criterion = "0.7"
+
 # The examples are Rust programs that use the Rust API, see examples/README.md
 [[example]]
 name = "simple_quic_client"
 required-features = ["quic"]
+
+# The benchmarks of csnet, written with criterion
+[[bench]]
+name = "socket"
+harness = false
 
 [profile.release]
 panic = "abort"

@@ -112,6 +112,13 @@ tests/unit/quic, tests/unit/data_plane/socket_fixture.c   the C QUIC tests of cs
 benchmarks/                                          the benchmarks of csnet (C++, Google Benchmark)
 ```
 
+## Additions after the sync with csnet 0c3d185
+
+```
+src/data_plane/checksum.rs                           the checksum of UDP and SCMP messages, which the socket sets
+                                                     and verifies
+```
+
 Sending and receiving do not allocate memory, as in csnet: the SCION header is serialized on the stack and sent with
 the path and the data as the vectors of one `sendmsg`; a packet is received into a head buffer on the stack followed
 by the buffers of the caller, and the data is moved to the start of them. `Packet`, `Udp`, `ScmpEcho` and `ScmpError`

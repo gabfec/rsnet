@@ -171,8 +171,14 @@ impl<'a> Packet<'a> {
         }
 
         let first_line = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let version = ((first_line >> 28) & 0xff) as u8;
+        if version != 0 {
+            // Only version 0 of the SCION header is defined
+            return Err(Error::PacketFieldInvalid);
+        }
+
         let mut packet = Packet {
-            version: ((first_line >> 28) & 0xff) as u8,
+            version,
             traffic_class: ((first_line >> 20) & 0xff) as u8,
             flow_id: first_line & 0xfffff,
             next_hdr: buf[4],
@@ -430,5 +436,13 @@ mod tests {
         buf[5] = ((EMPTY_PATH_HDR_LEN + 4) / 4) as u8;
         buf[8] = PathType::Scion as u8;
         assert_eq!(Packet::deserialize(&buf[..EMPTY_PATH_HDR_LEN + 2]).unwrap_err(), Error::NotEnoughData);
+    }
+
+    // Only version 0 of the SCION header is defined.
+    #[test]
+    fn deserialize_scion_packet_unknown_version() {
+        let mut buf = EMPTY_PATH_PACKET;
+        buf[0] |= 0x10;
+        assert_eq!(Packet::deserialize(&buf).unwrap_err(), Error::PacketFieldInvalid);
     }
 }

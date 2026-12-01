@@ -890,6 +890,11 @@ impl Socket {
             return None;
         }
 
+        // Packet is for another AS
+        if self.network.as_ref().is_some_and(|network| packet.dst_ia != network.topology.ia) {
+            return None;
+        }
+
         // The part of the payload that was received, and the part of it that is in the head buffer
         let payload_len = (received_len - hdr_len).min(announced_payload_len);
         let head_payload_len = (head_len - hdr_len).min(payload_len);

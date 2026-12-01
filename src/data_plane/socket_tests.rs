@@ -1158,6 +1158,26 @@ fn test_socket_ignores_wrong_scmp_checksums() {
 }
 
 #[test]
+fn test_socket_ignores_other_destination_ases() {
+    let f = Fixture::new();
+    let mut sender = f.bound_udp();
+    let mut receiver = f.bound_udp();
+    let receiver_addr = bound_address(&receiver);
+    let local_ia = f.ia();
+    set_receive_timeout(&mut receiver, 1000);
+
+    let mut packet = [0u8; 128];
+    let length = capture_packet(&mut sender, &receiver, b"data", local_ia, &mut packet);
+    let dst_ia_offset = crate::data_plane::packet::CMN_HDR_LEN;
+    packet[dst_ia_offset..dst_ia_offset + 8].copy_from_slice(&(local_ia.0 + 1).to_be_bytes());
+    refresh_checksum(&mut packet[..length]);
+    assert_eq!(verify_checksum(&packet[..length]), 0);
+    inject_packet(receiver_addr, &packet[..length]);
+
+    assert_only_valid_packet_received(&mut sender, &mut receiver, local_ia);
+}
+
+#[test]
 fn test_socket_ignores_unknown_versions() {
     let f = Fixture::new();
     let mut sender = f.bound_udp();

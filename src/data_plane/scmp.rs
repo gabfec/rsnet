@@ -24,6 +24,7 @@ use crate::data_plane::path::Path;
 use crate::error::{Error, Result};
 use crate::ia::Ia;
 
+/// The type, code and checksum that every SCMP message starts with.
 pub const SCMP_HDR_LEN: usize = 4;
 pub const SCMP_ECHO_HDR_LEN: usize = SCMP_HDR_LEN + 4;
 pub const SCMP_TRACEROUTE_LEN: usize = 24;
@@ -182,7 +183,7 @@ impl<'a> ScmpEcho<'a> {
         }
         buf[0] = self.kind.0;
         buf[1] = 0;
-        buf[2..4].copy_from_slice(&0u16.to_be_bytes()); // TODO checksum
+        buf[2..4].copy_from_slice(&0u16.to_be_bytes()); // The socket sets the checksum, which covers the SCION header
         buf[4..6].copy_from_slice(&self.id.to_be_bytes());
         buf[6..8].copy_from_slice(&self.seqno.to_be_bytes());
         buf[SCMP_ECHO_HDR_LEN..self.len()].copy_from_slice(self.data);
@@ -232,7 +233,7 @@ impl ScmpTraceroute {
         }
         buf[0] = self.kind.0;
         buf[1] = 0;
-        buf[2..4].copy_from_slice(&0u16.to_be_bytes()); // TODO checksum
+        buf[2..4].copy_from_slice(&0u16.to_be_bytes()); // The socket sets the checksum, which covers the SCION header
         buf[4..6].copy_from_slice(&self.id.to_be_bytes());
         buf[6..8].copy_from_slice(&self.seqno.to_be_bytes());
         buf[8..16].copy_from_slice(&self.ia.0.to_be_bytes());
@@ -323,7 +324,7 @@ impl<'a> ScmpError<'a> {
 
         buf[0] = self.kind.0;
         buf[1] = self.code;
-        buf[2..4].copy_from_slice(&0u16.to_be_bytes()); // TODO checksum
+        buf[2..4].copy_from_slice(&0u16.to_be_bytes()); // The socket sets the checksum, which covers the SCION header
 
         let info = &mut buf[SCMP_HDR_LEN..SCMP_HDR_LEN + info_len];
         info.fill(0);

@@ -136,7 +136,20 @@ pub(crate) mod tests {
         0x6f,
     ];
 
+    // SCMP echo request from 198.51.100.7 to 192.0.2.1, identifier 0x1234, sequence number 7 and the data "abc",
+    // checksum 0xbb18
+    #[rustfmt::skip]
+    const SCMP_ECHO_PACKET: [u8; 47] = [
+        0x00, 0x00, 0x00, 0x01, 0xca, 0x09, 0x00, 0x0b,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xff, 0x00,
+        0x00, 0x00, 0x01, 0x10, 0x00, 0x02, 0xff, 0x00,
+        0x00, 0x00, 0x02, 0x22, 0xc0, 0x00, 0x02, 0x01,
+        0xc6, 0x33, 0x64, 0x07, 0x80, 0x00, 0xbb, 0x18,
+        0x12, 0x34, 0x00, 0x07, 0x61, 0x62, 0x63,
+    ];
+
     const UDP_CHECKSUM_OFFSET: usize = 6;
+    const SCMP_CHECKSUM_OFFSET: usize = 2;
 
     /// Adds the message of a packet with its checksum to the checksum, as a receiver does. The result is 0 if the
     /// checksum is correct.
@@ -171,9 +184,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn checksum_scmp() {
+        assert_checksum(&SCMP_ECHO_PACKET, SCMP_CHECKSUM_OFFSET, 0xbb18);
+    }
+
+    #[test]
     fn checksum_verifies_correct_messages() {
         assert_eq!(verify(&UDP_IPV4_PACKET), 0);
         assert_eq!(verify(&UDP_IPV6_PACKET), 0);
+        assert_eq!(verify(&SCMP_ECHO_PACKET), 0);
     }
 
     // The checksum covers the pseudo-header, so a change of an address is detected as well as a change of the

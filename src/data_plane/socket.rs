@@ -30,7 +30,7 @@ use crate::data_plane::checksum::Checksum;
 use crate::data_plane::packet::{ADDR_TYPE_T4IP, ADDR_TYPE_T16IP, MAX_CMN_ADDR_HDR_LEN, MAX_HDR_LEN, Packet};
 use crate::data_plane::path::{Path, PathType};
 use crate::data_plane::path_cache::PathCache;
-use crate::data_plane::scmp::{self, ScmpError, ScmpErrorHandler};
+use crate::data_plane::scmp::{self, SCMP_HDR_LEN, ScmpError, ScmpErrorHandler};
 use crate::data_plane::selector::{DefaultSelector, PathSelector};
 use crate::data_plane::timestamp::{
     SCM_TIMESTAMPING, SO_TIMESTAMPING, TimestampState, cmsg_space, cmsgs,
@@ -627,11 +627,12 @@ impl Socket {
             return Err(Error::MsgTooLarge);
         }
 
-        // The header of the packet is followed by the path, the header of the UDP packet, if there is one, and the
-        // data. They are sent together as the vectors of one message, so nothing is copied or allocated. Only the
-        // vectors that are used are written: the array is not initialized, which would cost more than the rest.
+        // The header of the packet is followed by the path, the header of the UDP or SCMP message and the data. They
+        // are sent together as the vectors of one message, so nothing is copied or allocated. Only the vectors that
+        // are used are written: the array is not initialized, which would cost more than the rest.
         let mut packet_hdr = [0u8; MAX_CMN_ADDR_HDR_LEN];
         let mut udp_hdr = [0u8; UDP_HDR_LEN];
+        let mut scmp_hdr = [0u8; SCMP_HDR_LEN];
         let mut iov = [MaybeUninit::<libc::iovec>::uninit(); IOV_MAX + 3];
         let mut iov_len = 1;
 
@@ -656,13 +657,48 @@ impl Socket {
 
                 iov[iov_len].write(libc::iovec { iov_base: udp_hdr.as_mut_ptr() as *mut libc::c_void, iov_len: n });
                 iov_len += 1;
-            }
-            Proto::Scmp => packet.payload_len = data_len as u16,
-        }
 
-        for buf in data {
-            iov[iov_len].write(libc::iovec { iov_base: buf.as_ptr() as *mut libc::c_void, iov_len: buf.len() });
-            iov_len += 1;
+                for buf in data {
+                    iov[iov_len].write(libc::iovec { iov_base: buf.as_ptr() as *mut libc::c_void, iov_len: buf.len() });
+                    iov_len += 1;
+                }
+            }
+            Proto::Scmp => {
+                if data_len < SCMP_HDR_LEN {
+                    return Err(Error::PacketFieldInvalid);
+                }
+                packet.payload_len = data_len as u16;
+
+                // The checksum is in the message of the caller, which is not changed. Its header is sent from a copy
+                // that has the checksum, followed by the rest of the message.
+                let mut copied = 0;
+                for buf in data {
+                    let n = buf.len().min(SCMP_HDR_LEN - copied);
+                    scmp_hdr[copied..copied + n].copy_from_slice(&buf[..n]);
+                    copied += n;
+                }
+                scmp_hdr[2..4].fill(0);
+                let mut checksum = Checksum::new(&packet, u32::from(packet.payload_len), Proto::Scmp as u8);
+                checksum.add(&scmp_hdr);
+
+                let hdr_iov = iov_len;
+                iov_len += 1;
+                let mut skip = SCMP_HDR_LEN;
+                for buf in data {
+                    let rest = &buf[buf.len().min(skip)..];
+                    skip -= buf.len() - rest.len();
+                    checksum.add(rest);
+                    iov[iov_len]
+                        .write(libc::iovec { iov_base: rest.as_ptr() as *mut libc::c_void, iov_len: rest.len() });
+                    iov_len += 1;
+                }
+
+                scmp_hdr[2..4].copy_from_slice(&checksum.finish().to_be_bytes());
+                iov[hdr_iov].write(libc::iovec {
+                    iov_base: scmp_hdr.as_mut_ptr() as *mut libc::c_void,
+                    iov_len: SCMP_HDR_LEN,
+                });
+            }
         }
 
         let hdr_len = packet.serialize(&mut packet_hdr)?;
@@ -880,9 +916,9 @@ impl Socket {
             return None;
         }
 
-        // The checksum of a UDP message covers the whole message, so it is only verified if the message fit in the
-        // buffers. The message starts in the head buffer and continues at the start of the buffers of the caller.
-        if !truncated && packet.next_hdr == Proto::Udp as u8 {
+        // The checksum covers the whole message, so it is only verified if the message fit in the buffers. The
+        // message starts in the head buffer and continues at the start of the buffers of the caller.
+        if !truncated {
             let mut checksum = Checksum::new(&packet, u32::from(packet.payload_len), packet.next_hdr);
             checksum.add(head_payload);
             checksum.add_iov(bufs, payload_len - head_payload_len);

@@ -1048,6 +1048,62 @@ fn test_socket_udp_checksum_of_several_buffers() {
     assert_eq!(verify_checksum(&packet[..length]), 0);
 }
 
+// The checksum of an SCMP message is in the buffers of the caller, which are not changed. The header of the message
+// can be split over them.
+#[test]
+fn test_socket_scmp_checksum_is_sent() {
+    let f = Fixture::new();
+    let mut sender = f.scmp();
+    let mut receiver = f.scmp();
+    bind_loopback(&mut sender);
+    bind_loopback(&mut receiver);
+    let receiver_addr = bound_address(&receiver);
+    set_receive_timeout(&mut receiver, 1000);
+
+    let data = [1u8, 2, 3];
+    let echo = ScmpEcho { kind: ScmpType::ECHO_REQUEST, id: 7, seqno: 3, data: &data };
+    let mut request = vec![0u8; echo.len()];
+    echo.serialize(&mut request).unwrap();
+    request[2] = 0xde;
+    request[3] = 0xad;
+    let original = request.clone();
+
+    let bufs = [
+        IoSlice::new(&request[..1]),
+        IoSlice::new(&request[1..1]),
+        IoSlice::new(&request[1..3]),
+        IoSlice::new(&request[3..]),
+    ];
+    assert_eq!(
+        sender.send_msg_vectored(&bufs, Dest::Addr(receiver_addr), f.ia(), None, 0).unwrap(),
+        request.len()
+    );
+    assert_eq!(request, original);
+
+    let mut packet = [0u8; 128];
+    let length = recv_raw(&receiver, &mut packet);
+    assert!(length > request.len());
+    assert_eq!(verify_checksum(&packet[..length]), 0);
+
+    // Only the checksum differs from the message of the caller
+    let message = &packet[length - request.len()..length];
+    assert_eq!(message[..2], request[..2]);
+    assert_eq!(message[4..], request[4..]);
+}
+
+#[test]
+fn test_socket_scmp_message_shorter_than_header() {
+    let f = Fixture::new();
+    let mut sender = f.scmp();
+    let mut receiver = f.scmp();
+    bind_loopback(&mut receiver);
+    let message = [0x80u8, 0x00, 0x00];
+    assert_eq!(
+        send_to(&mut sender, &message, bound_address(&receiver), f.ia()).unwrap_err(),
+        Error::PacketFieldInvalid
+    );
+}
+
 #[test]
 fn test_socket_ignores_wrong_checksums() {
     let f = Fixture::new();
@@ -1073,6 +1129,32 @@ fn test_socket_ignores_wrong_checksums() {
     inject_packet(receiver_addr, &changed);
 
     assert_only_valid_packet_received(&mut sender, &mut receiver, local_ia);
+}
+
+// An SCMP error with a wrong checksum does not reach the handler.
+#[test]
+fn test_socket_ignores_wrong_scmp_checksums() {
+    let f = Fixture::new();
+    let mut generator = f.scmp();
+    let mut sock = f.udp();
+    bind_loopback(&mut generator);
+    bind_loopback(&mut sock);
+    let sock_addr = bound_address(&sock);
+    set_receive_timeout(&mut sock, 1000);
+
+    let record = record_errors(&mut sock);
+
+    let error = [0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, 0xbb];
+    assert_eq!(send_to(&mut generator, &error, sock_addr, f.ia()).unwrap(), error.len());
+    let mut packet = [0u8; 128];
+    let length = recv_raw(&sock, &mut packet);
+    assert!(length > 0);
+    packet[length - 1] ^= 0x01;
+    inject_packet(sock_addr, &packet[..length]);
+
+    let mut buf = [0u8; 16];
+    assert_eq!(recv(&mut sock, &mut buf, libc::MSG_DONTWAIT).unwrap_err(), Error::WouldBlock);
+    assert!(record.lock().unwrap().is_empty());
 }
 
 #[derive(Default)]

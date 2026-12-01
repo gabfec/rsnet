@@ -14,6 +14,7 @@
 
 //! The data plane: packets, paths and sockets.
 
+pub mod checksum;
 pub mod packet;
 pub mod path;
 pub mod path_cache;

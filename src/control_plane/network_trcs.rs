@@ -214,7 +214,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::control_plane::pki::cert_chain::tests::{EXPIRED_TIME, VALID_TIME, chain};
+    use crate::control_plane::pki::cert_chain::tests::{EXPIRED_TIME, VALID_TIME, chain, fixture};
+    use crate::control_plane::pki::cert_chain::{CertChain, SIGNATURE_ALGORITHM_ECDSA_WITH_SHA256};
     use crate::control_plane::topology::Topology;
 
     // The TRCs are the ones of the test fixtures of testdata/pki, ISD 1 in PEM and ISD 2 in DER. The directory also has
@@ -293,5 +294,47 @@ mod tests {
     #[test]
     fn update_trcs_without_trcs() {
         assert_eq!(network().update_trcs(1, 1, 2, VALID_TIME), Err(Error::TrcInvalid));
+    }
+
+    const NUM_THREADS: usize = 8;
+    const NUM_ROUNDS: usize = 20;
+
+    // What each client thread of the e2e test server_with_multiple_clients does: load the TRCs into its own network,
+    // verify a certificate chain against them and a signature with the chain.
+    fn load_and_verify(as_cert: &[u8], ca_cert: &[u8], message: &[u8], signature: &[u8]) -> Result<()> {
+        let net = network();
+        net.load_trcs(&trc_dir("trcs"))?;
+        let chain = CertChain::parse(as_cert, ca_cert)?;
+        net.verify_chain(&chain, VALID_TIME)?;
+        chain.verify_signature(SIGNATURE_ALGORITHM_ECDSA_WITH_SHA256, &[message], signature)
+    }
+
+    // Several threads load TRCs and verify at the same time. csnet needs this test for the global state of mbedTLS
+    // (PSA), which it resets before each round; the RustCrypto crates have no global state to reset.
+    #[test]
+    fn load_and_verify_concurrently() {
+        let as_cert = fixture("ISD1-ASff00_0_133.as.crt");
+        let ca_cert = fixture("ISD1-ASff00_0_133.ca.crt");
+        let message = fixture("message");
+        let signature = fixture("message.sig");
+
+        let mut num_failed = 0;
+        for _ in 0..NUM_ROUNDS {
+            // The threads of a round start at the same time
+            let start = std::sync::Barrier::new(NUM_THREADS);
+            num_failed += std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..NUM_THREADS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            load_and_verify(&as_cert, &ca_cert, &message, &signature)
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|thread| thread.join().unwrap()).filter(Result::is_err).count()
+            });
+        }
+
+        assert_eq!(num_failed, 0);
     }
 }

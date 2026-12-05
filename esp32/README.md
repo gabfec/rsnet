@@ -36,6 +36,13 @@ topology, the firewall and the Wi-Fi is the one of the
   ESP-IDF refuses.
 - The chips with a RISC-V core (ESP32-C2, C3, C5, C6, H2, P4) need only the standard Rust toolchain.
 
+## The API of the Control Plane
+
+The example uses the control service with the topology file of the SPIFFS partition. To use the endhost API instead,
+enable it in `idf.py menuconfig` under csnet example and set its URL (`CONFIG_CSNET_ENDHOST_API`, which builds the
+crate with its feature `endhost-api`). The firmware then contains only the endhost API. The QUIC example reads the
+topology file. The ESP32 has no Unix sockets, so the URL is an http URL.
+
 ## Building
 
 ```bash

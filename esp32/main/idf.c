@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The calls of ESP-IDF whose configuration is filled by C macros, for the application in src/ (see src/idf.rs). Their
+// The calls of ESP-IDF whose configuration is filled by C macros, and the configuration of the example,, for the application in src/ (see src/idf.rs). Their
 // structs depend on the version of the managed component led_strip (2.5 on ESP-IDF 5, 3.1 on ESP-IDF 6) and on the
 // configuration (SNTP), so they are not redefined in Rust. One function per call.
 
@@ -43,6 +43,14 @@ esp_err_t app_led_strip_new_rmt_device(int gpio, uint32_t max_leds, uint32_t res
 	};
 	return led_strip_new_rmt_device(&strip_config, &rmt_config, strip);
 }
+
+#ifdef CONFIG_CSNET_ENDHOST_API
+// The URL of the endhost API, CONFIG_CSNET_ENDHOST_API_URL of the csnet example menu
+const char *app_endhost_api_url(void)
+{
+	return CONFIG_CSNET_ENDHOST_API_URL;
+}
+#endif
 
 #ifdef CONFIG_CSNET_QUIC
 // esp_netif_sntp_init() with ESP_NETIF_SNTP_DEFAULT_CONFIG(server). The server name must stay valid.

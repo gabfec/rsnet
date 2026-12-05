@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use scion::api::{Error, FETCH_OPT_DEBUG, Ia, Network, Path, Socket, Topology, fetch_paths_with_options};
 
-use crate::{TOPOLOGY_PATH, idf, led};
+use crate::{idf, led};
 
 const DST_ADDR: &str = "[fd00:f00d:cafe::7f00:55]:31000";
 const DST_IA: Ia = Ia::new(2, 0xff00_0000_0222); // 2-ff00:0:222
@@ -50,7 +50,13 @@ fn select_path(path: &Path) -> bool {
 fn udp_example() -> Result<(), Failure> {
     let src_ip = idf::station_ipv4();
 
-    let topology = Arc::new(Topology::from_file(TOPOLOGY_PATH).map_err(failed("Topology init failed", false))?);
+    // The topology comes from the endhost API if the csnet example menu enables it, or else from the topology file.
+    // Only the function that is called refers to its API, so the firmware contains only one.
+    #[cfg(feature = "endhost-api")]
+    let topology = Topology::from_endhost_api(&idf::endhost_api_url(), None);
+    #[cfg(not(feature = "endhost-api"))]
+    let topology = Topology::from_file(crate::TOPOLOGY_PATH);
+    let topology = Arc::new(topology.map_err(failed("Topology init failed", false))?);
     let network = Network::new(topology.clone());
 
     let dst_addr: SocketAddr = DST_ADDR.parse().unwrap();

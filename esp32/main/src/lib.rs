@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! The example of the ESP32 firmware, with the Rust API of rsnet (`scion::api`, `scion::quic`): connects to the
-//! Wi-Fi, mounts the topology from SPIFFS and runs the UDP example, or with the feature `quic` (`CONFIG_CSNET_QUIC`)
+//! Wi-Fi, mounts the topology from SPIFFS and runs the UDP example (with the feature `endhost-api`, whose topology
+//! comes from the endhost API), or with the feature `quic` (`CONFIG_CSNET_QUIC`)
 //! the QUIC client example against `scripts/run-quic-server.sh`. The LED shows the state: blue while running, green
 //! on success, red on failure.
 
@@ -30,7 +31,8 @@ use idf::{Led, esp_error_check};
 
 /// The GPIO of the RGB LED of the board.
 const BLINK_GPIO: i32 = 48;
-/// The topology of the local AS, on the SPIFFS partition.
+/// The topology of the local AS, on the SPIFFS partition. With the endhost API, only the QUIC example reads it.
+#[cfg_attr(all(feature = "endhost-api", not(feature = "quic")), allow(dead_code))]
 const TOPOLOGY_PATH: &str = "/spiffs/topology.json";
 /// The stack of the task of an example.
 const TASK_STACK_SIZE: usize = 32 * 1024;

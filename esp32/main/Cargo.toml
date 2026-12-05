@@ -19,6 +19,9 @@ rsnet = { path = "../.." }
 quic = ["rsnet/quic"]
 # CONFIG_CSNET_QUIC_DEBUG: print the QUIC packet log
 quic-debug = ["quic"]
+# CONFIG_CSNET_ENDHOST_API: the UDP example creates its topology with the endhost API at
+# CONFIG_CSNET_ENDHOST_API_URL instead of the topology file
+endhost-api = []
 
 # The firmware is its own workspace, not a member of the one of rsnet
 [workspace]

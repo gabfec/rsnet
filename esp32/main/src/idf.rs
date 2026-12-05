@@ -160,3 +160,16 @@ pub fn station_ipv4() -> Ipv4Addr {
     esp_error_check!(unsafe { esp_netif_get_ip_info(netif, &mut ip_info) });
     Ipv4Addr::from(ip_info.ip.to_ne_bytes())
 }
+
+#[cfg(feature = "endhost-api")]
+unsafe extern "C" {
+    // idf.c
+    safe fn app_endhost_api_url() -> *const core::ffi::c_char;
+}
+
+/// The URL of the endhost API, `CONFIG_CSNET_ENDHOST_API_URL` of the csnet example menu.
+#[cfg(feature = "endhost-api")]
+pub fn endhost_api_url() -> String {
+    // SAFETY: the URL is a string constant of the configuration
+    unsafe { CStr::from_ptr(app_endhost_api_url()) }.to_string_lossy().into_owned()
+}

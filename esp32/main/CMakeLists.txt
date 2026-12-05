@@ -13,6 +13,9 @@ if (NOT CMAKE_BUILD_EARLY_EXPANSION)
     if (CONFIG_CSNET_QUIC_DEBUG)
         list(APPEND APP_CARGO_FEATURES quic-debug)
     endif ()
+    if (CONFIG_CSNET_ENDHOST_API)
+        list(APPEND APP_CARGO_FEATURES endhost-api)
+    endif ()
 
     # The Xtensa backend of the Rust toolchain of Espressif also fails on rustls in the link-time optimisation of this
     # crate ("Cannot select: XtensaISD::PCREL_WRAPPER", with fat and thin LTO, at any opt-level and number of codegen

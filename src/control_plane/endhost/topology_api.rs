@@ -77,7 +77,7 @@ pub(crate) fn from_endhost_api(url: &[u8], ia: Ia) -> Result<Topology> {
         .map_err(|_| Error::ControlServiceResponseInvalid)?;
 
     // A Unix socket is neither IPv4 nor IPv6, its topology is IPv4 like csnet's
-    let server_family = match &server.addr {
+    let server_family = match &server.addrs[0] {
         Address::Tcp(addr) => AddrFamily::of(&addr.ip()),
         #[cfg(all(unix, not(target_os = "espidf")))]
         Address::Unix(_) => AddrFamily::Inet,

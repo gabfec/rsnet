@@ -48,8 +48,8 @@ pub enum Address {
 /// A server of unary ConnectRPC calls over HTTP/1.1.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Server {
-    /// The address of the server.
-    pub addr: Address,
+    /// The addresses of the host, which a call tries in order.
+    pub addrs: Vec<Address>,
     /// The value of the Host header.
     pub host: Vec<u8>,
     /// The prefix of the path of each procedure, without a trailing slash.
@@ -209,7 +209,7 @@ impl Server {
                     return Err(Error::AddrInvalid);
                 }
                 return Ok(Server {
-                    addr: Address::Unix(path.to_path_buf()),
+                    addrs: vec![Address::Unix(path.to_path_buf())],
                     host: b"localhost".to_vec(),
                     path_prefix: Vec::new(),
                 });
@@ -229,14 +229,15 @@ impl Server {
         if !is_valid_url_part(authority, true) || !is_valid_url_part(prefix, false) {
             return Err(Error::AddrInvalid);
         }
-        let addr = parse_address(authority, true, HTTP_PORT)?;
+        // All the addresses of the host
+        let addrs = lookup(authority, true, HTTP_PORT)?.into_iter().map(Address::Tcp).collect();
 
         // The prefix of the paths, without a trailing slash
         let mut prefix_len = prefix.len();
         while prefix_len > 0 && prefix[prefix_len - 1] == b'/' {
             prefix_len -= 1;
         }
-        Ok(Server { addr: Address::Tcp(addr), host: authority.to_vec(), path_prefix: prefix[..prefix_len].to_vec() })
+        Ok(Server { addrs, host: authority.to_vec(), path_prefix: prefix[..prefix_len].to_vec() })
     }
 }
 
@@ -400,8 +401,9 @@ fn parse_response(response: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-/// Calls a procedure, for example `/scion.endhost.v1.UnderlayService/ListUnderlays`, with a request message. Returns
-/// the message of the response.
+/// Calls a procedure, for example `/scion.endhost.v1.UnderlayService/ListUnderlays`, with a request message, at the
+/// first address of the server that accepts the connection. Returns the message of the response, or
+/// [`Error::ControlServiceConnectFail`] if no address accepts the connection.
 pub fn call(server: &Server, procedure: &str, request: &[u8]) -> Result<Vec<u8>> {
     let mut header = Vec::new();
     header.extend_from_slice(b"POST ");
@@ -418,7 +420,12 @@ pub fn call(server: &Server, procedure: &str, request: &[u8]) -> Result<Vec<u8>>
         .as_bytes(),
     );
 
-    let mut stream = Stream::connect(&server.addr).map_err(|_| Error::ControlServiceConnectFail)?;
+    // The first address of the server that accepts the connection
+    let mut stream = server
+        .addrs
+        .iter()
+        .find_map(|addr| Stream::connect(addr).ok())
+        .ok_or(Error::ControlServiceConnectFail)?;
     stream.write_all(&header).map_err(|_| Error::ControlServiceRequestFail)?;
     stream.write_all(request).map_err(|_| Error::ControlServiceRequestFail)?;
 
@@ -442,7 +449,7 @@ mod tests {
     #[test]
     fn server_init_ipv4_with_prefix() {
         let server = server("http://10.0.0.1:8080/endhost/").unwrap();
-        assert_eq!(server.addr, Address::Tcp("10.0.0.1:8080".parse().unwrap()));
+        assert_eq!(server.addrs, [Address::Tcp("10.0.0.1:8080".parse().unwrap())]);
         assert_eq!(server.host, b"10.0.0.1:8080");
         assert_eq!(server.path_prefix, b"/endhost");
     }
@@ -450,7 +457,7 @@ mod tests {
     #[test]
     fn server_init_ipv6_default_port() {
         let server = server("http://[::1]").unwrap();
-        assert_eq!(server.addr, Address::Tcp("[::1]:80".parse().unwrap()));
+        assert_eq!(server.addrs, [Address::Tcp("[::1]:80".parse().unwrap())]);
         assert_eq!(server.host, b"[::1]");
         assert_eq!(server.path_prefix, b"");
     }
@@ -458,7 +465,7 @@ mod tests {
     #[test]
     fn server_init_unix_socket() {
         let server = server("unix:/run/scion/endhost.sock").unwrap();
-        assert_eq!(server.addr, Address::Unix(PathBuf::from("/run/scion/endhost.sock")));
+        assert_eq!(server.addrs, [Address::Unix(PathBuf::from("/run/scion/endhost.sock"))]);
     }
 
     #[test]
@@ -614,14 +621,34 @@ mod tests {
         assert_call(None, false, Err(Error::ControlServiceRequestFail));
     }
 
+    // An address of the loopback interface where nothing listens, as the listening socket is closed
+    fn closed_address() -> SocketAddr {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    // A host with several addresses, of which the first one does not accept connections
+    #[test]
+    fn call_second_address() {
+        // A mock server that answers one call
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec();
+        let mock = MockServer::start(vec![MockReply::new(&format!("/api{PROCEDURE}"), Some(response))], false);
+
+        // The URL of the mock server has one address, which comes second, after an address where nothing listens
+        let mut server = server(&mock.url).unwrap();
+        assert_eq!(server.addrs.len(), 1);
+        server.addrs.insert(0, Address::Tcp(closed_address()));
+
+        // The call cannot connect to the first address, and gets its response from the second one
+        let result = call(&server, PROCEDURE, &[]);
+        mock.stop();
+
+        assert_eq!(result.unwrap(), b"hello");
+    }
+
     #[test]
     fn call_not_reachable() {
-        // Nothing listens on the port after the listening socket is closed
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-
-        let server = server(&format!("http://127.0.0.1:{port}")).unwrap();
+        let server = server(&format!("http://127.0.0.1:{}", closed_address().port())).unwrap();
         assert_eq!(call(&server, PROCEDURE, &[]).unwrap_err(), Error::ControlServiceConnectFail);
     }
 }

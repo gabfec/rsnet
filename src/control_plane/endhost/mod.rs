@@ -133,7 +133,11 @@ mod tests {
     // Creates a topology and its network from a mock server that answers with the underlays and then with the other
     // responses
     fn create_network(replies: Vec<MockReply>) -> (MockServer, Network) {
-        let mut all_replies = vec![MockReply::new(LIST_UNDERLAYS_PATH, Some(underlays_response(false)))];
+        // The topology asks for the underlays of all the local ASes
+        let request = proto::ListUnderlaysRequest::default().encode_to_vec();
+        let underlays =
+            MockReply { request: Some(request), ..MockReply::new(LIST_UNDERLAYS_PATH, Some(underlays_response(false))) };
+        let mut all_replies = vec![underlays];
         all_replies.extend(replies);
         let mock = MockServer::start(all_replies, false);
 
@@ -141,10 +145,29 @@ mod tests {
         (mock, Network::new(Arc::new(topology)))
     }
 
+    // A reply that expects a request message
+    fn expect(path: &str, request: &impl Message, response: Vec<u8>) -> MockReply {
+        MockReply { request: Some(request.encode_to_vec()), ..MockReply::new(path, Some(response)) }
+    }
+
+    fn segments_request(src: Ia, dst: Ia) -> proto::ListSegmentsRequest {
+        proto::ListSegmentsRequest { src_isd_as: src.0, dst_isd_as: dst.0, ..Default::default() }
+    }
+
+    fn chains_request(ia: Ia, subject_key_id: &[u8]) -> proto::ListChainsRequest {
+        proto::ListChainsRequest {
+            subjects: vec![proto::Subject { isd_as: ia.0, subject_key_id: subject_key_id.to_vec() }],
+            at_least_valid_since: VALID_TIME as u32,
+            at_least_valid_until: VALID_TIME as u32,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn fetch_no_segments() {
         let body = proto::ListSegmentsResponse::default().encode_to_vec();
-        let (mock, net) = create_network(vec![MockReply::new(LIST_SEGMENTS_PATH, Some(ok_response(&body)))]);
+        let request = segments_request(ia("1-ff00:0:111"), ia("2-ff00:0:211"));
+        let (mock, net) = create_network(vec![expect(LIST_SEGMENTS_PATH, &request, ok_response(&body))]);
 
         let segments = fetch_segments(&net, net.topology.ia, ia("2-ff00:0:211"));
         mock.stop();
@@ -158,11 +181,87 @@ mod tests {
     #[test]
     fn fetch_segments_error() {
         let error = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_vec();
-        let (mock, net) = create_network(vec![MockReply::new(LIST_SEGMENTS_PATH, Some(error))]);
+        let request = segments_request(ia("1-ff00:0:111"), ia("2-ff00:0:211"));
+        let (mock, net) = create_network(vec![expect(LIST_SEGMENTS_PATH, &request, error)]);
 
         let result = fetch_segments(&net, net.topology.ia, ia("2-ff00:0:211"));
         mock.stop();
         assert_eq!(result.unwrap_err(), Error::ControlServiceError);
+    }
+
+    // The signed body of an AS entry, with a hop entry
+    fn as_entry_body(ia: Ia, next_ia: Ia, hop_entry: Option<proto::HopEntry>) -> proto::AsEntrySignedBody {
+        proto::AsEntrySignedBody {
+            isd_as: ia.0,
+            next_isd_as: next_ia.0,
+            hop_entry,
+            peer_entries: Vec::new(),
+            mtu: 1472,
+            extensions: None,
+        }
+    }
+
+    // Packs the signed body of the AS entry of a segment
+    fn pack_as_entry(segment: &mut proto::PathSegment, body: &proto::AsEntrySignedBody) {
+        let header_and_body = proto::HeaderAndBodyInternal { header: Vec::new(), body: body.encode_to_vec() };
+        let signed = proto::SignedMessage { header_and_body: header_and_body.encode_to_vec(), signature: Vec::new() };
+        segment.as_entries = vec![proto::AsEntry { signed: Some(signed) }];
+    }
+
+    // A hop entry whose hop field has a MAC
+    fn hop_entry(mac: Vec<u8>) -> proto::HopEntry {
+        let hop_field = proto::HopField { ingress: 0, egress: 1, exp_time: 63, mac };
+        proto::HopEntry { hop_field: Some(hop_field), ingress_mtu: 0 }
+    }
+
+    // A path segment with one AS entry, whose segment ID tells the segments apart
+    fn segment(segment_id: u16, ia: Ia, next_ia: Ia) -> proto::PathSegment {
+        let info = proto::SegmentInformation { timestamp: 1, segment_id: u32::from(segment_id) };
+        let mut segment = proto::PathSegment { segment_info: info.encode_to_vec(), as_entries: Vec::new() };
+        pack_as_entry(&mut segment, &as_entry_body(ia, next_ia, Some(hop_entry(vec![1, 2, 3, 4, 5, 6]))));
+        segment
+    }
+
+    // Checks that a list has the one segment of a type and an AS
+    fn assert_segments(segments: &SegmentList, segment_type: SegmentType, segment_id: u16, ia: Ia) {
+        assert_eq!(segments.segment_type, segment_type);
+        assert_eq!(segments.segments.len(), 1);
+        assert_eq!(segments.segments[0].info.segment_id, segment_id);
+        assert_eq!(segments.segments[0].as_entries.len(), 1);
+        assert_eq!(segments.segments[0].as_entries[0].local, ia);
+    }
+
+    // Fetches the segments from src to dst from a mock endhost API that answers with a response
+    fn fetch_mock_segments(response: &proto::ListSegmentsResponse, src: Ia, dst: Ia) -> Segments {
+        let reply = expect(LIST_SEGMENTS_PATH, &segments_request(src, dst), ok_response(&response.encode_to_vec()));
+        let (mock, net) = create_network(vec![reply]);
+        let segments = fetch_segments(&net, src, dst);
+        mock.stop();
+        segments.unwrap()
+    }
+
+    // The up, core and down segments of a response keep their types, see the SegmentType of seg.proto
+    #[test]
+    fn fetch_up_core_and_down_segments() {
+        // A path from src through the core ASes core_1 and core_2 to dst
+        let src = ia("1-ff00:0:111");
+        let core_1 = ia("1-ff00:0:110");
+        let core_2 = ia("2-ff00:0:210");
+        let dst = ia("2-ff00:0:211");
+
+        // A segment starts at a core AS, and its ID tells it apart from the others
+        let response = proto::ListSegmentsResponse {
+            up_segments: vec![segment(0x1111, core_1, src)],
+            core_segments: vec![segment(0x2222, core_2, core_1)],
+            down_segments: vec![segment(0x3333, core_2, dst)],
+            next_page_token: Vec::new(),
+        };
+        let segments = fetch_mock_segments(&response, src, dst);
+
+        // Each list has the segment of its type
+        assert_segments(&segments.ups, SegmentType::Up, 0x1111, core_1);
+        assert_segments(&segments.cores, SegmentType::Core, 0x2222, core_2);
+        assert_segments(&segments.downs, SegmentType::Down, 0x3333, core_2);
     }
 
     // Answers ListChains with the chain of 1-ff00:0:133
@@ -175,13 +274,13 @@ mod tests {
         };
         let body = proto::ListChainsResponse { chains: vec![pb_chain], next_page_token: Vec::new() }.encode_to_vec();
         let response = ok_response(&body);
+        let expected = chain();
         let (mock, net) = create_network(vec![
-            MockReply::new(LIST_CHAINS_PATH, Some(response.clone())),
-            MockReply::new(LIST_CHAINS_PATH, Some(response)),
+            expect(LIST_CHAINS_PATH, &chains_request(expected.ia, expected.as_cert.subject_key_id()), response.clone()),
+            expect(LIST_CHAINS_PATH, &chains_request(expected.ia, &[1, 2, 3]), response),
         ]);
         net.load_trcs(&trc_dir()).unwrap();
 
-        let expected = chain();
         let fetched = fetch_chain(&net, expected.ia, expected.as_cert.subject_key_id(), VALID_TIME);
         // Another subject key ID
         let other = fetch_chain(&net, expected.ia, &[1, 2, 3], VALID_TIME);
@@ -196,8 +295,8 @@ mod tests {
         let body = proto::GetTrcResponse { trc: fixture("ISD1-B1-S1.trc") }.encode_to_vec();
         let empty_body = proto::GetTrcResponse::default().encode_to_vec();
         let (mock, net) = create_network(vec![
-            MockReply::new(GET_TRC_PATH, Some(ok_response(&body))),
-            MockReply::new(GET_TRC_PATH, Some(ok_response(&empty_body))),
+            expect(GET_TRC_PATH, &proto::GetTrcRequest { isd: 1, base: 1, serial: 1 }, ok_response(&body)),
+            expect(GET_TRC_PATH, &proto::GetTrcRequest { isd: 1, base: 1, serial: 2 }, ok_response(&empty_body)),
         ]);
 
         let fetched = fetch_trc(&net, 1, 1, 1);

@@ -117,7 +117,11 @@ mod tests {
 
     // Creates a topology from a mock server that answers with the underlays
     fn create_topology(ia: Option<Ia>, two_local_ases: bool) -> Result<Topology> {
-        let reply = MockReply::new(LIST_UNDERLAYS_PATH, Some(underlays_response(two_local_ases)));
+        let request = proto::ListUnderlaysRequest { isd_as: ia.unwrap_or(Ia(0)).0 }.encode_to_vec();
+        let reply = MockReply {
+            request: Some(request),
+            ..MockReply::new(LIST_UNDERLAYS_PATH, Some(underlays_response(two_local_ases)))
+        };
         let mock = MockServer::start(vec![reply], false);
         let result = Topology::from_endhost_api(&mock.url, ia);
         mock.stop();

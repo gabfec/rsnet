@@ -452,11 +452,15 @@ mod tests {
     // Calls the procedure on a mock server that answers with a response, and checks the result
     fn assert_call(response: Option<&str>, unix_socket: bool, expected: Result<&str>) {
         let path = if unix_socket { PROCEDURE.to_string() } else { format!("/api{PROCEDURE}") };
-        let reply = MockReply::new(&path, response.map(|r| r.as_bytes().to_vec()));
+        let request = [0x08, 0x01];
+        let reply = MockReply {
+            request: Some(request.to_vec()),
+            ..MockReply::new(&path, response.map(|r| r.as_bytes().to_vec()))
+        };
         let mock = MockServer::start(vec![reply], unix_socket);
 
         let server = server(&mock.url).unwrap();
-        let result = call(&server, PROCEDURE, &[0x08, 0x01]);
+        let result = call(&server, PROCEDURE, &request);
         mock.stop();
 
         assert_eq!(result, expected.map(|m| m.as_bytes().to_vec()), "{response:?}");
@@ -490,7 +494,7 @@ mod tests {
     fn call_error_status() {
         assert_call(
             Some(
-                "HTTP/1.1 501 Not Implemented\r\nContent-Type: application/json\r\nContent-Length: 23\r\n\r\n\
+                "HTTP/1.1 501 Not Implemented\r\nContent-Type: application/json\r\nContent-Length: 24\r\n\r\n\
                  {\"code\":\"unimplemented\"}",
             ),
             false,

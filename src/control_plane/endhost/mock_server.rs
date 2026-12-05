@@ -21,6 +21,7 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use prost::Message;
 
@@ -32,13 +33,15 @@ use crate::ia::Ia;
 pub struct MockReply {
     /// The path of the request, the server answers 400 to another one.
     pub path: String,
+    /// The protobuf message of the request, `None` for any, else 400 to another one.
+    pub request: Option<Vec<u8>>,
     /// The HTTP response, `None` to close the connection without an answer.
     pub response: Option<Vec<u8>>,
 }
 
 impl MockReply {
     pub fn new(path: &str, response: Option<Vec<u8>>) -> MockReply {
-        MockReply { path: path.to_string(), response }
+        MockReply { path: path.to_string(), request: None, response }
     }
 }
 
@@ -48,6 +51,21 @@ pub struct MockServer {
     /// The path of the Unix socket, `None` for TCP.
     unix_path: Option<PathBuf>,
     thread: JoinHandle<()>,
+}
+
+/// The time that a test has to make all its requests, after which the server fails the test instead of waiting forever.
+const TIME_LIMIT: Duration = Duration::from_secs(10);
+
+/// Retries a non-blocking accept until it succeeds, and fails the test after the time limit.
+fn until_deadline<T>(mut accept: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + TIME_LIMIT;
+    loop {
+        if let Some(conn) = accept() {
+            return conn;
+        }
+        assert!(Instant::now() < deadline, "the mock server did not get all its connections");
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// A connection to the mock server.
@@ -87,7 +105,14 @@ fn read_request(conn: &mut dyn Connection, reply: &MockReply) -> bool {
     }
 
     let request_line = format!("POST {} HTTP/1.1\r\n", reply.path);
-    body_start.is_some() && request.starts_with(request_line.as_bytes())
+    let Some(body_start) = body_start.filter(|_| request.starts_with(request_line.as_bytes())) else {
+        return false;
+    };
+    reply.request.as_ref().is_none_or(|expected| {
+        body_len == expected.len()
+            && request.len() >= body_start + body_len
+            && &request[body_start..][..body_len] == expected
+    })
 }
 
 impl MockServer {
@@ -100,31 +125,47 @@ impl MockServer {
             let path = std::env::temp_dir().join(format!("rsnet-mock-{}-{n}.sock", std::process::id()));
             let _ = std::fs::remove_file(&path);
             let listener = UnixListener::bind(&path).unwrap();
-            accept = Box::new(move || Box::new(listener.accept().unwrap().0));
+            listener.set_nonblocking(true).unwrap();
+            accept = Box::new(move || {
+                let conn = until_deadline(|| listener.accept().ok().map(|(conn, _)| conn));
+                conn.set_nonblocking(false).unwrap();
+                conn.set_read_timeout(Some(TIME_LIMIT)).unwrap();
+                Box::new(conn)
+            });
             (format!("unix:{}", path.display()), Some(path))
         } else {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
-            accept = Box::new(move || Box::new(listener.accept().unwrap().0));
+            listener.set_nonblocking(true).unwrap();
+            accept = Box::new(move || {
+                let conn = until_deadline(|| listener.accept().ok().map(|(conn, _)| conn));
+                conn.set_nonblocking(false).unwrap();
+                conn.set_read_timeout(Some(TIME_LIMIT)).unwrap();
+                Box::new(conn)
+            });
             (format!("http://127.0.0.1:{port}/api"), None)
         };
 
         let mut accept = accept;
         let thread = thread::spawn(move || {
             let bad_request = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+            let mut all_expected = true;
             for reply in &replies {
                 let mut conn = accept();
                 if !read_request(&mut *conn, reply) {
+                    all_expected = false;
                     let _ = conn.write_all(bad_request);
                 } else if let Some(response) = &reply.response {
                     let _ = conn.write_all(response);
                 }
             }
+            assert!(all_expected, "the mock server got an unexpected request");
         });
         MockServer { url, unix_path, thread }
     }
 
-    /// Waits until the mock server has answered all the connections.
+    /// Waits until the mock server has answered all the connections, and fails if it did not answer them all, or if a
+    /// request was not the expected one.
     pub fn stop(self) {
         let result = self.thread.join();
         if let Some(path) = &self.unix_path {

@@ -16,7 +16,7 @@
 
 use std::ffi::{CStr, c_char, c_int};
 
-use crate::control_plane::bootstrapper;
+use crate::control_plane::control_service::bootstrapper;
 use crate::error::{Error, to_code};
 
 /// Tries to automatically bootstrap the topology and store it.

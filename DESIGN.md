@@ -28,7 +28,7 @@ src/error.rs, ia.rs, addr.rs, util/*                      foundation (done)
 src/common/{hop_field,info_field,as_entry,path_segment,path_collection}.rs   foundation (done)
 src/data_plane/{path,packet}.rs                           foundation (done)
 src/control_plane/{topology,network,path_metadata}.rs     type definitions (done); logic added by owners below
-src/control_plane/{grpc,proto,segment,path_fetch,bootstrapper}.rs; topology file parsing; ffi/{topology,network,bootstrap}.rs   NET
+src/control_plane/{proto,segment,path_fetch}.rs, control_service/{mod,grpc,bootstrapper,topology_file}.rs; ffi/{topology,network,bootstrap}.rs   NET
 src/control_plane/{graph,policy}.rs; path_metadata collect/print; ffi/{path,policy}.rs   PATHS
 src/data_plane/{udp,scmp,selector,underlay}.rs; ffi/{scmp,selector}.rs; Path/PathCollection SCMP methods   LEAF
 src/data_plane/{socket,timestamp}.rs; ffi/{socket,timestamp}.rs; src/api/*; examples/*.rs   SOCKET
@@ -51,12 +51,11 @@ C handle conventions (all created with `Box::into_raw`, freed with the matching 
 from `Path::metadata`, freed with the path) so that `scion_path_get_metadata` can return a stable pointer.
 
 ```rust
-// control_plane/topology.rs (NET): Topology::from_file(path: &Path|&str) -> Result<Topology>   (same validation/error codes as csnet topology.c)
-// control_plane/segment.rs (NET)
+// control_plane/control_service/topology_file.rs (NET): Topology::from_file(path: &Path|&str) -> Result<Topology>   (same validation/error codes as csnet topology_file.c)
+// control_plane/control_service/mod.rs (NET)
 pub struct SplitSegments { pub up: Option<(Ia, Ia)>, pub core: Option<(Ia, Ia)>, pub down: Option<(Ia, Ia)> }
 pub fn split_segments(src: Ia, src_is_core: bool, dst: Ia, dst_is_core: bool) -> Result<SplitSegments>;
-pub fn path_segments_lookup(topology: &Topology, src: Ia, dst: Ia) -> Result<Vec<PathSegment>>;
-pub fn dst_core_check(topology: &Topology, src: Ia, dst: Ia) -> Result<bool>;
+pub fn fetch_segments(network: &Network, src: Ia, dst: Ia) -> Result<Segments>;   // control_plane::fetch_segments
 // control_plane/path_fetch.rs (NET)
 pub fn fetch(network: &Network, dst: Ia, opt: u32) -> Result<PathCollection>;      // = scion_path_collection_fetch
 pub const FETCH_OPT_DEBUG: u32 = 1;
@@ -125,3 +124,13 @@ the path and the data as the vectors of one `sendmsg`; a packet is received into
 by the buffers of the caller, and the data is moved to the start of them. `Packet`, `Udp`, `ScmpEcho` and `ScmpError`
 borrow the buffers they are deserialized from. The received path is stored in a `Path` whose buffer is reused
 (`scion_path_create()`).
+
+## Additions after the sync with csnet 84654d0
+
+```
+src/control_plane/mod.rs                             the requests of a network to the control plane: fetch_segments,
+                                                     fetch_chain, fetch_trc
+src/control_plane/control_service/                   the control service as the API of the control plane: its
+                                                     requests (gRPC), the topology file and the bootstrapper
+src/control_plane/segment.rs                         the conversion and verification of the segments of a response
+```

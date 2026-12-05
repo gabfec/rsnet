@@ -15,9 +15,8 @@
 //! Fetching the paths to a destination AS.
 
 use crate::common::path_collection::PathCollection;
-use crate::control_plane::graph;
 use crate::control_plane::network::Network;
-use crate::control_plane::segment;
+use crate::control_plane::{self, graph};
 use crate::data_plane::path::Path;
 use crate::error::Result;
 use crate::ia::Ia;
@@ -26,7 +25,7 @@ use crate::ia::Ia;
 pub const FETCH_OPT_DEBUG: u32 = 1;
 
 /// Returns the available paths between the local AS and the destination AS by fetching the required path segments
-/// from the control service of the local AS.
+/// from the control plane of the local AS.
 pub fn fetch(network: &Network, dst: Ia, opt: u32) -> Result<PathCollection> {
     let topology = &*network.topology;
     let src = topology.ia;
@@ -35,18 +34,9 @@ pub fn fetch(network: &Network, dst: Ia, opt: u32) -> Result<PathCollection> {
         return Ok(PathCollection::from_paths(vec![Path::empty(src)]));
     }
 
-    let src_is_core = topology.is_local_as_core();
-    let dst_is_core = segment::dst_core_check(topology, src, dst)?;
-    let split = segment::split_segments(src, src_is_core, dst, dst_is_core)?;
+    let segments = control_plane::fetch_segments(network, src, dst)?;
+    let (ups, cores, downs) = (&segments.ups.segments, &segments.cores.segments, &segments.downs.segments);
 
-    let lookup = |request: Option<(Ia, Ia)>| match request {
-        Some((from, to)) => segment::path_segments_lookup(network, from, to),
-        None => Ok(Vec::new()),
-    };
-    let ups = lookup(split.up)?;
-    let cores = lookup(split.core)?;
-    let downs = lookup(split.down)?;
-
-    let paths = graph::build_paths(src, dst, topology, &ups, &cores, &downs, opt)?;
+    let paths = graph::build_paths(src, dst, topology, ups, cores, downs, opt)?;
     Ok(PathCollection::from_paths(paths))
 }

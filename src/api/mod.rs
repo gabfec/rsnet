@@ -52,7 +52,7 @@ use crate::data_plane::socket::{Dest, Proto, SCION_SO_DEBUG};
 pub use crate::addr::{AddrFamily, format as format_addr, parse as parse_addr};
 pub use crate::common::path_collection::PathCollection;
 #[cfg(not(target_os = "espidf"))]
-pub use crate::control_plane::bootstrapper::bootstrap;
+pub use crate::control_plane::control_service::bootstrapper::bootstrap;
 pub use crate::control_plane::network::Network;
 pub use crate::control_plane::path_fetch::{FETCH_OPT_DEBUG, fetch as fetch_paths_with_options};
 pub use crate::control_plane::path_metadata::{GeoCoordinates, IfId, LinkType, PathInterface, PathMetadata};

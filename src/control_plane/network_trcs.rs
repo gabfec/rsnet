@@ -14,19 +14,13 @@
 
 //! The TRCs of a network, and the certificate chains that are verified against them.
 
-use prost::Message;
-
-use crate::control_plane::grpc;
 use crate::control_plane::network::Network;
+use crate::control_plane;
 use crate::control_plane::pki::cert::pem_decode;
 use crate::control_plane::pki::cert_chain::CertChain;
 use crate::control_plane::pki::trc::Trc;
-use crate::control_plane::proto;
 use crate::error::{Error, Result};
 use crate::ia::Ia;
-
-const CHAINS_PATH: &str = "/proto.control_plane.v1.TrustMaterialService/Chains";
-const TRC_PATH: &str = "/proto.control_plane.v1.TrustMaterialService/TRC";
 
 const TRC_FILE_EXTENSION: &str = ".trc";
 const PEM_TRC_HEADER: &str = "-----BEGIN TRC-----";
@@ -71,16 +65,6 @@ fn verify_chain(trcs: &[Trc], chain: &CertChain, now: i64) -> Result<()> {
     match find_trc(trcs, latest.isd, latest.base, latest.serial - 1) {
         Some(previous) if in_grace_period => chain.verify(previous, now),
         _ => result,
-    }
-}
-
-// Sends a request to the control service and decodes its answer
-fn call<R: Message + Default>(network: &Network, path: &str, request: &impl Message) -> Result<R> {
-    let response = grpc::unary_call(network.topology.cs_addr, path, &request.encode_to_vec())?;
-    match response.status {
-        Some(0) => R::decode(response.message.as_slice()).map_err(|_| Error::ControlServiceResponseInvalid),
-        None => Err(Error::ControlServiceRequestFail),
-        Some(_) => Err(Error::ControlServiceError),
     }
 }
 
@@ -136,43 +120,24 @@ impl Network {
         verify_chain(&self.trcs.lock().unwrap_or_else(|e| e.into_inner()), chain, now)
     }
 
-    /// Fetches the certificate chains of an AS with a subject key ID from the control service, and returns the first
-    /// one that the network verifies at a time. Returns [`Error::CertChainUnverified`] if none of them can be
-    /// verified.
-    pub fn fetch_chain(&self, ia: Ia, subject_key_id: &[u8], now: i64) -> Result<CertChain> {
-        let request = proto::ChainsRequest {
-            isd_as: ia.0,
-            subject_key_id: subject_key_id.to_vec(),
-            date: Some(proto::Timestamp { seconds: now, nanos: 0 }),
-        };
-        let response: proto::ChainsResponse = call(self, CHAINS_PATH, &request)?;
-        response
-            .chains
-            .iter()
-            .filter_map(|c| CertChain::parse(&c.as_cert, &c.ca_cert).ok())
-            .find(|chain| {
-                chain.ia == ia && chain.as_cert.subject_key_id() == subject_key_id && self.verify_chain(chain, now).is_ok()
-            })
-            .ok_or(Error::CertChainUnverified)
+    /// Verifies a chain that was requested for an AS and a subject key ID at a time: it must be a chain of the AS with
+    /// the subject key ID, which the network verifies, see [`Network::verify_chain`]. Returns
+    /// [`Error::CertChainUnverified`] otherwise.
+    pub fn verify_requested_chain(&self, chain: &CertChain, ia: Ia, subject_key_id: &[u8], now: i64) -> Result<()> {
+        if chain.ia != ia || chain.as_cert.subject_key_id() != subject_key_id {
+            return Err(Error::CertChainUnverified);
+        }
+        self.verify_chain(chain, now)
     }
 
-    // Fetches a TRC from the control service
-    fn fetch_trc(&self, isd: u16, base: u64, serial: u64) -> Result<Trc> {
-        let request = proto::TrcRequest { isd: u32::from(isd), base_number: base, serial };
-        let response: proto::TrcResponse = call(self, TRC_PATH, &request)?;
-        // The control service answers with an empty TRC if it does not have the TRC
-        if response.trc.is_empty() {
-            return Err(Error::TrcInvalid);
-        }
-        let trc = Trc::parse(&response.trc)?;
-        if trc.isd != isd || trc.base != base || trc.serial != serial {
-            return Err(Error::TrcInvalid);
-        }
-        Ok(trc)
+    /// Fetches the certificate chains of an AS with a subject key ID from the control plane, and returns the first one
+    /// that the network verifies at a time. Returns [`Error::CertChainUnverified`] if none of them can be verified.
+    pub fn fetch_chain(&self, ia: Ia, subject_key_id: &[u8], now: i64) -> Result<CertChain> {
+        control_plane::fetch_chain(self, ia, subject_key_id, now)
     }
 
     /// Updates the TRCs of an ISD up to a TRC, as far as the network does not have it: fetches the TRCs after the
-    /// latest TRC of the ISD from the control service, and adds each that is valid at a time and an update of the TRC
+    /// latest TRC of the ISD from the control plane, and adds each that is valid at a time and an update of the TRC
     /// before it. Returns [`Error::TrcInvalid`] if a TRC is not such an update, also if the network has no TRC of the
     /// ISD with the same base number.
     pub fn update_trcs(&self, isd: u16, base: u64, serial: u64, now: i64) -> Result<()> {
@@ -189,7 +154,10 @@ impl Network {
 
         for next_serial in latest_serial + 1..=serial {
             // The TRCs are not locked while the TRC is fetched, the TRC is verified with them locked
-            let trc = self.fetch_trc(isd, base, next_serial)?;
+            let trc = control_plane::fetch_trc(self, isd, base, next_serial)?;
+            if trc.isd != isd || trc.base != base || trc.serial != next_serial {
+                return Err(Error::TrcInvalid);
+            }
 
             // A TRC that is not valid yet cannot have signed anything
             if now < trc.not_before {

@@ -264,6 +264,43 @@ mod tests {
         assert_segments(&segments.downs, SegmentType::Down, 0x3333, core_2);
     }
 
+    // A malformed segment, which a network without TRCs does not verify, is left out, and the other segments are kept
+    #[test]
+    fn fetch_malformed_segments() {
+        let src = ia("1-ff00:0:111");
+        let core_1 = ia("1-ff00:0:110");
+        let dst = ia("2-ff00:0:211");
+
+        // A well-formed up segment
+        let good = segment(0x1111, core_1, src);
+
+        // An up segment whose hop field has a MAC longer than the 6 bytes of a MAC
+        let mut long_mac = segment(0x2222, core_1, src);
+        pack_as_entry(&mut long_mac, &as_entry_body(core_1, src, Some(hop_entry(vec![0; 64]))));
+
+        // An up segment whose segment information is not a protobuf message
+        let mut no_info = segment(0x3333, core_1, src);
+        no_info.segment_info = vec![0xff; 32];
+
+        // A down segment whose AS entry has no hop field
+        let mut no_hop_field = segment(0x4444, core_1, dst);
+        pack_as_entry(&mut no_hop_field, &as_entry_body(core_1, dst, None));
+
+        // The good segment is between two malformed up segments
+        let response = proto::ListSegmentsResponse {
+            up_segments: vec![long_mac, good, no_info],
+            core_segments: Vec::new(),
+            down_segments: vec![no_hop_field],
+            next_page_token: Vec::new(),
+        };
+        let segments = fetch_mock_segments(&response, src, dst);
+
+        // Only the good segment is left
+        assert_segments(&segments.ups, SegmentType::Up, 0x1111, core_1);
+        assert!(segments.cores.segments.is_empty());
+        assert!(segments.downs.segments.is_empty());
+    }
+
     // Answers ListChains with the chain of 1-ff00:0:133
     #[test]
     fn fetch_chain_of_as() {

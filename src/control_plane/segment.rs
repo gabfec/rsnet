@@ -49,11 +49,10 @@ impl SegmentList {
     }
 }
 
+/// Converts a hop field, and fails if it is missing or its MAC does not have the length of a MAC.
 fn hop_field_from_proto(pb: Option<&proto::HopField>) -> Result<HopField> {
     let pb = pb.ok_or(Error::ControlServiceResponseInvalid)?;
-    let mut mac = [0u8; MAC_LEN];
-    let n = pb.mac.len().min(MAC_LEN);
-    mac[..n].copy_from_slice(&pb.mac[..n]);
+    let mac: [u8; MAC_LEN] = pb.mac.as_slice().try_into().map_err(|_| Error::ControlServiceResponseInvalid)?;
     Ok(HopField {
         ingress_router_alert: false,
         egress_router_alert: false,
@@ -105,6 +104,9 @@ fn as_entry_from_proto(pb: &proto::AsEntry) -> Result<AsEntry> {
     let body = proto::AsEntrySignedBody::decode(header_and_body.body.as_slice()).map_err(invalid)?;
 
     let hop_entry = body.hop_entry.as_ref().ok_or(Error::ControlServiceResponseInvalid)?;
+    if body.peer_entries.len() > usize::from(u16::MAX) {
+        return Err(Error::ControlServiceResponseInvalid);
+    }
     let mut peer_entries = Vec::with_capacity(body.peer_entries.len());
     for peer in &body.peer_entries {
         peer_entries.push(PeerEntry {
@@ -194,8 +196,25 @@ fn verify_segment(network: &Network, cache: &mut Vec<CertChain>, segment: &proto
     Ok(())
 }
 
+/// Converts a path segment. Returns [`Error::ControlServiceResponseInvalid`] if the segment is malformed.
+fn segment_from_proto(pb_seg: &proto::PathSegment) -> Result<PathSegment> {
+    let info = proto::SegmentInformation::decode(pb_seg.segment_info.as_slice())
+        .map_err(|_| Error::ControlServiceResponseInvalid)?;
+    let as_entries = pb_seg.as_entries.iter().map(as_entry_from_proto).collect::<Result<Vec<_>>>()?;
+    Ok(PathSegment {
+        info: SegmentInfo {
+            timestamp: info.timestamp,
+            // In the Go proto definition the segment ID is uint32. However, in the SCION dataplane specification the
+            // segment ID is only 16-bit wide, hence it is cast down.
+            segment_id: info.segment_id as u16,
+        },
+        as_entries,
+    })
+}
+
 /// Converts the path segments of a response of the control plane. If the network has TRCs, the segments that cannot
-/// be verified against them are left out.
+/// be verified against them are left out, and so are the malformed segments, which a network without TRCs does not
+/// verify.
 pub fn segments_from_proto(network: &Network, pb_segments: &[proto::PathSegment]) -> Result<Vec<PathSegment>> {
     // Without TRCs, the segments cannot be verified, see Network::load_trcs()
     let verify = network.has_trcs();
@@ -219,18 +238,12 @@ pub fn segments_from_proto(network: &Network, pb_segments: &[proto::PathSegment]
             }
         }
 
-        let info = proto::SegmentInformation::decode(pb_seg.segment_info.as_slice())
-            .map_err(|_| Error::ControlServiceResponseInvalid)?;
-        let as_entries = pb_seg.as_entries.iter().map(as_entry_from_proto).collect::<Result<Vec<_>>>()?;
-        segments.push(PathSegment {
-            info: SegmentInfo {
-                timestamp: info.timestamp,
-                // In the Go proto definition the segment ID is uint32. However, in the SCION dataplane
-                // specification the segment ID is only 16-bit wide, hence it is cast down.
-                segment_id: info.segment_id as u16,
-            },
-            as_entries,
-        });
+        // A malformed segment, which a network without TRCs does not verify, is left out
+        match segment_from_proto(pb_seg) {
+            Err(Error::MemAllocFail) => return Err(Error::MemAllocFail),
+            Err(_) => {}
+            Ok(segment) => segments.push(segment),
+        }
     }
     Ok(segments)
 }

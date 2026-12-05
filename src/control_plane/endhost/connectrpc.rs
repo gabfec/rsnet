@@ -15,7 +15,8 @@
 //! A client of unary [ConnectRPC](https://connectrpc.com/docs/protocol) calls over HTTP/1.1, without TLS, like
 //! `connectrpc.c` of csnet.
 //!
-//! The URLs and the responses are handled as bytes, as csnet handles them as C strings.
+//! The URLs and the responses are handled as bytes, as csnet handles them as C strings. The sockets block, and time
+//! out after 10 s, as csnet's do.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -29,7 +30,8 @@ use crate::error::{Error, Result};
 
 const HTTP_PORT: u16 = 80;
 const MAX_HOST_LEN: usize = 255;
-/// The timeout of the connection, of each send and of each receive.
+/// The timeout of the connection, and of each send and receive of a call, like the SO_RCVTIMEO and SO_SNDTIMEO of
+/// csnet (TIMEOUT_SECONDS).
 const TIMEOUT: Duration = Duration::from_secs(10);
 const INITIAL_RESPONSE_SIZE: usize = 4096;
 const MAX_RESPONSE_SIZE: usize = 16 * 1024 * 1024;
@@ -54,54 +56,6 @@ pub struct Server {
     pub host: Vec<u8>,
     /// The prefix of the path of each procedure, without a trailing slash.
     pub path_prefix: Vec<u8>,
-}
-
-/// Whether a byte is a space for `strtoul()` (`isspace()` of the C locale).
-fn is_c_space(c: u8) -> bool {
-    matches!(c, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
-}
-
-/// Parses an unsigned number like `strtoul()` and `strtoull()` of C: leading spaces, a sign, for base 16 an optional
-/// `0x`, and the digits, of which a too large value saturates and a negative one wraps around. Returns the value and
-/// the number of bytes parsed, which is 0 if there are no digits.
-fn strtoull(s: &[u8], base: u32) -> (u64, usize) {
-    let mut i = 0;
-    while i < s.len() && is_c_space(s[i]) {
-        i += 1;
-    }
-    let negative = i < s.len() && s[i] == b'-';
-    if i < s.len() && (s[i] == b'+' || s[i] == b'-') {
-        i += 1;
-    }
-    if base == 16
-        && i + 2 < s.len()
-        && s[i] == b'0'
-        && (s[i + 1] | 0x20) == b'x'
-        && (s[i + 2] as char).is_digit(16)
-    {
-        i += 2;
-    }
-    let start = i;
-    let mut value: u64 = 0;
-    let mut overflow = false;
-    while i < s.len() {
-        let Some(digit) = (s[i] as char).to_digit(base) else { break };
-        match value.checked_mul(u64::from(base)).and_then(|v| v.checked_add(u64::from(digit))) {
-            Some(v) => value = v,
-            None => overflow = true,
-        }
-        i += 1;
-    }
-    if i == start {
-        return (0, 0);
-    }
-    if overflow {
-        (u64::MAX, i)
-    } else if negative {
-        (value.wrapping_neg(), i)
-    } else {
-        (value, i)
-    }
 }
 
 /// Parses a port of 1 to 5 digits, from 1 to 65535.
@@ -249,25 +203,40 @@ enum Stream {
 }
 
 impl Stream {
-    fn connect(addr: &Address) -> std::io::Result<Stream> {
+    /// Connects to an address with a blocking socket, whose sends and receives time out after [`TIMEOUT`]. A TCP
+    /// connection times out after [`TIMEOUT`] too, as csnet's connect() does with SO_SNDTIMEO on Linux.
+    fn connect(addr: &Address) -> Option<Stream> {
         let stream = match addr {
-            Address::Tcp(addr) => Stream::Tcp(TcpStream::connect_timeout(addr, TIMEOUT)?),
+            Address::Tcp(addr) => Stream::Tcp(TcpStream::connect_timeout(addr, TIMEOUT).ok()?),
             #[cfg(all(unix, not(target_os = "espidf")))]
-            Address::Unix(path) => Stream::Unix(UnixStream::connect(path)?),
+            Address::Unix(path) => Stream::Unix(UnixStream::connect(path).ok()?),
         };
-        match &stream {
-            Stream::Tcp(s) => {
-                s.set_read_timeout(Some(TIMEOUT))?;
-                s.set_write_timeout(Some(TIMEOUT))?;
-            }
+        // As in csnet, a socket without the timeouts is still used
+        let _ = match &stream {
+            Stream::Tcp(s) => s.set_read_timeout(Some(TIMEOUT)).and_then(|()| s.set_write_timeout(Some(TIMEOUT))),
             #[cfg(all(unix, not(target_os = "espidf")))]
-            Stream::Unix(s) => {
-                s.set_read_timeout(Some(TIMEOUT))?;
-                s.set_write_timeout(Some(TIMEOUT))?;
+            Stream::Unix(s) => s.set_read_timeout(Some(TIMEOUT)).and_then(|()| s.set_write_timeout(Some(TIMEOUT))),
+        };
+        Some(stream)
+    }
+
+    /// Sends all of a buffer. An interrupted send is retried, and one that times out fails.
+    fn send_all(&mut self, mut buf: &[u8]) -> Result<()> {
+        while !buf.is_empty() {
+            match self.write(buf) {
+                Ok(0) => return Err(Error::ControlServiceRequestFail),
+                Ok(n) => buf = &buf[n..],
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return Err(Error::ControlServiceRequestFail),
             }
         }
-        Ok(stream)
+        Ok(())
     }
+}
+
+/// Connects to the first address of a server that accepts the connection.
+fn connect_to_server(server: &Server) -> Option<Stream> {
+    server.addrs.iter().find_map(Stream::connect)
 }
 
 impl Read for Stream {
@@ -294,116 +263,187 @@ impl Write for Stream {
     }
 }
 
-/// Reads until the server closes the connection.
-fn receive_all(stream: &mut Stream) -> Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(INITIAL_RESPONSE_SIZE);
-    let mut chunk = [0u8; INITIAL_RESPONSE_SIZE];
-    loop {
-        // csnet keeps a byte of its buffer of at most 16 MiB for a terminating 0
-        if buf.len() == MAX_RESPONSE_SIZE - 1 {
-            return Err(Error::ControlServiceResponseInvalid);
-        }
-        let max = chunk.len().min(MAX_RESPONSE_SIZE - 1 - buf.len());
-        match stream.read(&mut chunk[..max]) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return Err(Error::ControlServiceRequestFail),
-        }
-    }
-    if buf.is_empty() {
-        return Err(Error::ControlServiceRequestFail);
-    }
-    Ok(buf)
-}
-
 /// Finds a byte string in a buffer.
 fn find(buf: &[u8], needle: &[u8]) -> Option<usize> {
     buf.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Decodes a body with the chunked transfer coding, see RFC 9112, section 7.1.
-fn decode_chunked(body: &[u8]) -> Result<Vec<u8>> {
-    let invalid = Error::ControlServiceResponseInvalid;
+/// Parses an unsigned number at the start of a string like `strtoull()` of C, which csnet uses: after white space and
+/// a sign, the digits of the base, and with base 16 a `0x` prefix. A negative number wraps around, and one that does
+/// not fit is `u64::MAX`. Returns the number and the length that it takes, 0 if the string has no digits.
+fn strtoull(s: &[u8], base: u32) -> (u64, usize) {
+    let mut i = s.iter().take_while(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')).count();
+    let negative = s.get(i) == Some(&b'-');
+    if matches!(s.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let digit = |i: usize| s.get(i).and_then(|&c| (c as char).to_digit(base));
+    if base == 16 && s.get(i) == Some(&b'0') && matches!(s.get(i + 1), Some(b'x' | b'X')) && digit(i + 2).is_some() {
+        i += 2;
+    }
+    let start = i;
+    let mut value: Option<u64> = Some(0);
+    while let Some(d) = digit(i) {
+        value = value.and_then(|v| v.checked_mul(u64::from(base))).and_then(|v| v.checked_add(u64::from(d)));
+        i += 1;
+    }
+    if i == start {
+        return (0, 0);
+    }
+    let value = match value {
+        None => u64::MAX,
+        Some(v) if negative => v.wrapping_neg(),
+        Some(v) => v,
+    };
+    (value, i)
+}
+
+/// What has been received of a response: complete with its body, or not yet.
+#[derive(Debug, PartialEq, Eq)]
+enum Parsed {
+    Complete(Vec<u8>),
+    Incomplete,
+}
+
+/// Walks the chunks of a body with the chunked transfer coding, see RFC 9112, section 7.1, and decodes them, like
+/// `walk_chunks()` of csnet. Returns the decoded body once the last chunk and the trailer section are complete.
+fn walk_chunks(body: &[u8]) -> Result<Parsed> {
     let mut decoded = Vec::new();
     let mut read = 0;
     loop {
-        let (chunk_size, parsed) = strtoull(&body[read..], 16);
-        let size_end = read + parsed;
-        let line_end = find(&body[size_end..], b"\r\n").map(|i| size_end + i);
-        let (Some(line_end), true) = (line_end, parsed > 0) else { return Err(invalid) };
-        read = line_end + 2;
-        if chunk_size == 0 {
-            return Ok(decoded);
+        let (chunk_size, size_len) = strtoull(&body[read..], 16);
+        let size_end = read + size_len;
+        let Some(line_len) = find(&body[size_end..], b"\r\n") else {
+            return Ok(Parsed::Incomplete);
+        };
+        if size_end == read {
+            return Err(Error::ControlServiceResponseInvalid);
         }
-        let remaining = (body.len() - read) as u64;
-        if chunk_size > remaining || remaining - chunk_size < 2 {
-            return Err(invalid);
+        read = size_end + line_len + 2;
+        let remaining = &body[read..];
+        if chunk_size == 0 {
+            // The trailer section ends with an empty line
+            if !remaining.starts_with(b"\r\n") && find(remaining, b"\r\n\r\n").is_none() {
+                return Ok(Parsed::Incomplete);
+            }
+            return Ok(Parsed::Complete(decoded));
+        }
+        if chunk_size > remaining.len() as u64 || remaining.len() - chunk_size as usize <= 1 {
+            return Ok(Parsed::Incomplete);
         }
         let chunk_size = chunk_size as usize;
-        if &body[read + chunk_size..read + chunk_size + 2] != b"\r\n" {
-            return Err(invalid);
+        if &remaining[chunk_size..chunk_size + 2] != b"\r\n" {
+            return Err(Error::ControlServiceResponseInvalid);
         }
-        decoded.extend_from_slice(&body[read..read + chunk_size]);
+        decoded.extend_from_slice(&remaining[..chunk_size]);
         read += chunk_size + 2;
     }
 }
 
-/// Whether a header line has a name, compared without case, followed by a colon.
-fn header_value<'a>(line: &'a [u8], name: &str) -> Option<&'a [u8]> {
-    let name_len = name.len() + 1;
-    (line.len() > name_len && line[..name.len()].eq_ignore_ascii_case(name.as_bytes()) && line[name.len()] == b':')
-        .then(|| &line[name_len..])
-}
-
-/// Finds the body of an HTTP response with the status code 200, see RFC 9112.
-fn parse_response(response: &[u8]) -> Result<Vec<u8>> {
-    let invalid = Error::ControlServiceResponseInvalid;
-    let headers_end = find(response, b"\r\n\r\n");
-    let Some(headers_end) = headers_end.filter(|_| response.len() >= "HTTP/1.1 200".len() && starts_with(response, "HTTP/1."))
-    else {
-        return Err(invalid);
+/// Finds the body of an HTTP response with the status code 200, see RFC 9112, in what has been received of it, like
+/// `parse_response()` of csnet. The response is complete at its Content-Length or last chunk, or else when the server
+/// closes the connection.
+///
+/// As in csnet, the parser is lenient: the status code is the 3 bytes after `HTTP/1.x `, Content-Length is a number of
+/// `strtoull()` followed by spaces or tabs only, the last one counts, and any Transfer-Encoding that contains
+/// `chunked` is chunked, which overrides Content-Length.
+fn parse_response(response: &[u8], closed: bool) -> Result<Parsed> {
+    let Some(headers_end) = find(response, b"\r\n\r\n") else {
+        if !closed {
+            return Ok(Parsed::Incomplete);
+        }
+        return Err(if response.is_empty() {
+            Error::ControlServiceRequestFail
+        } else {
+            Error::ControlServiceResponseInvalid
+        });
     };
+    if response.len() < "HTTP/1.1 200".len() || !starts_with(response, "HTTP/1.") {
+        return Err(Error::ControlServiceResponseInvalid);
+    }
 
     // ConnectRPC answers a failed call with another status code and a JSON body that describes the error
-    if &response["HTTP/1.1 ".len().."HTTP/1.1 200".len()] != b"200" {
+    if &response["HTTP/1.1 ".len()..][..3] != b"200" {
         return Err(Error::ControlServiceError);
     }
 
     let mut chunked = false;
     let mut content_length = None;
-    let mut line = find(response, b"\r\n").unwrap_or(0) + 2;
+    let mut line = find(response, b"\r\n").unwrap_or(headers_end) + 2;
     while line < headers_end {
-        let line_end = line + find(&response[line..headers_end + 2], b"\r\n").unwrap_or(0);
+        let line_end = line + find(&response[line..headers_end + 2], b"\r\n").unwrap_or(headers_end - line);
         let header = &response[line..line_end];
-        if let Some(value) = header_value(header, "content-length") {
-            let (length, parsed) = strtoull(value, 10);
-            if !value[parsed..].iter().all(|&c| c == b' ' || c == b'\t') {
-                return Err(invalid);
+        let content_length_name = b"content-length:";
+        let transfer_encoding_name = b"transfer-encoding:";
+        if header.len() > content_length_name.len()
+            && header[..content_length_name.len()].eq_ignore_ascii_case(content_length_name)
+        {
+            let number = line + content_length_name.len();
+            let (value, value_len) = strtoull(&response[number..], 10);
+            content_length = Some(value);
+            let mut number_end = number + value_len;
+            while number_end < line_end && matches!(response[number_end], b' ' | b'\t') {
+                number_end += 1;
             }
-            content_length = Some(length);
-        } else if let Some(value) = header_value(header, "transfer-encoding") {
-            if value.windows("chunked".len()).any(|w| w.eq_ignore_ascii_case(b"chunked")) {
-                chunked = true;
+            if number_end != line_end {
+                return Err(Error::ControlServiceResponseInvalid);
             }
+        } else if header.len() > transfer_encoding_name.len()
+            && header[..transfer_encoding_name.len()].eq_ignore_ascii_case(transfer_encoding_name)
+        {
+            chunked |= header[transfer_encoding_name.len()..].windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked"));
         }
         line = line_end + 2;
     }
 
     let body = &response[headers_end + 4..];
     if chunked {
-        return decode_chunked(body);
+        return match walk_chunks(body)? {
+            Parsed::Incomplete if closed => Err(Error::ControlServiceResponseInvalid),
+            parsed => Ok(parsed),
+        };
     }
-    match content_length {
-        Some(length) if length > body.len() as u64 => Err(invalid),
-        Some(length) => Ok(body[..length as usize].to_vec()),
-        None => Ok(body.to_vec()),
+    if let Some(content_length) = content_length {
+        if content_length > body.len() as u64 {
+            return if closed { Err(Error::ControlServiceResponseInvalid) } else { Ok(Parsed::Incomplete) };
+        }
+        return Ok(Parsed::Complete(body[..content_length as usize].to_vec()));
+    }
+    if !closed {
+        return Ok(Parsed::Incomplete);
+    }
+    Ok(Parsed::Complete(body.to_vec()))
+}
+
+/// Receives a response until it is complete, which a server that keeps the connection open does not tell otherwise,
+/// and returns its body. The response is parsed again after each receive, as csnet does.
+fn receive_response(stream: &mut Stream) -> Result<Vec<u8>> {
+    let mut response = Vec::with_capacity(INITIAL_RESPONSE_SIZE);
+    let mut chunk = [0u8; INITIAL_RESPONSE_SIZE];
+    loop {
+        // csnet keeps a byte of its buffer for a terminating 0
+        let space = MAX_RESPONSE_SIZE - 1 - response.len();
+        if space == 0 {
+            return Err(Error::ControlServiceResponseInvalid);
+        }
+        // An interrupted receive is retried, and one that times out fails
+        let received = match stream.read(&mut chunk[..space.min(INITIAL_RESPONSE_SIZE)]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(Error::ControlServiceRequestFail),
+        };
+        response.extend_from_slice(&chunk[..received]);
+        if let Parsed::Complete(body) = parse_response(&response, received == 0)? {
+            return Ok(body);
+        }
     }
 }
 
 /// Calls a procedure, for example `/scion.endhost.v1.UnderlayService/ListUnderlays`, with a request message, at the
 /// first address of the server that accepts the connection. Returns the message of the response, or
-/// [`Error::ControlServiceConnectFail`] if no address accepts the connection.
+/// [`Error::ControlServiceConnectFail`] if no address accepts the connection. The connection, and each send and
+/// receive, time out after 10 s, as the sockets of csnet do. The response ends with its Content-Length or its last
+/// chunk, or else when the server closes the connection, and has to follow RFC 9112.
 pub fn call(server: &Server, procedure: &str, request: &[u8]) -> Result<Vec<u8>> {
     let mut header = Vec::new();
     header.extend_from_slice(b"POST ");
@@ -420,17 +460,10 @@ pub fn call(server: &Server, procedure: &str, request: &[u8]) -> Result<Vec<u8>>
         .as_bytes(),
     );
 
-    // The first address of the server that accepts the connection
-    let mut stream = server
-        .addrs
-        .iter()
-        .find_map(|addr| Stream::connect(addr).ok())
-        .ok_or(Error::ControlServiceConnectFail)?;
-    stream.write_all(&header).map_err(|_| Error::ControlServiceRequestFail)?;
-    stream.write_all(request).map_err(|_| Error::ControlServiceRequestFail)?;
-
-    let response = receive_all(&mut stream)?;
-    parse_response(&response)
+    let mut stream = connect_to_server(server).ok_or(Error::ControlServiceConnectFail)?;
+    stream.send_all(&header)?;
+    stream.send_all(request)?;
+    receive_response(&mut stream)
 }
 
 #[cfg(test)]
@@ -555,12 +588,14 @@ mod tests {
         }
     }
 
-    // Calls the procedure on a mock server that answers with a response, and checks the result
-    fn assert_call(response: Option<&str>, unix_socket: bool, expected: Result<&str>) {
+    // Calls the procedure on a mock server that answers with a response, and keeps the connection open if it should,
+    // and checks the result
+    fn assert_call_keep_open(response: Option<&str>, unix_socket: bool, keep_open: bool, expected: Result<&str>) {
         let path = if unix_socket { PROCEDURE.to_string() } else { format!("/api{PROCEDURE}") };
         let request = [0x08, 0x01];
         let reply = MockReply {
             request: Some(request.to_vec()),
+            keep_open,
             ..MockReply::new(&path, response.map(|r| r.as_bytes().to_vec()))
         };
         let mock = MockServer::start(vec![reply], unix_socket);
@@ -570,6 +605,10 @@ mod tests {
         mock.stop();
 
         assert_eq!(result, expected.map(|m| m.as_bytes().to_vec()), "{response:?}");
+    }
+
+    fn assert_call(response: Option<&str>, unix_socket: bool, expected: Result<&str>) {
+        assert_call_keep_open(response, unix_socket, false, expected);
     }
 
     #[test]
@@ -614,6 +653,103 @@ mod tests {
         assert_call(Some("this is not http, it is some plain text of a server"), false, invalid);
         assert_call(Some("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello"), false, invalid);
         assert_call(Some("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nhello\r\n0\r\n\r\n"), false, invalid);
+    }
+
+    // A server that keeps the connection open after its response, which ends with its length or its last chunk
+    #[test]
+    fn call_connection_kept_open() {
+        assert_call_keep_open(Some("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"), false, true, Ok("hello"));
+        assert_call_keep_open(Some("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), false, true, Ok(""));
+        assert_call_keep_open(
+            Some("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
+            false,
+            true,
+            Ok("hello"),
+        );
+        assert_call_keep_open(
+            Some("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\nTrailer: 1\r\n\r\n"),
+            false,
+            true,
+            Ok("hello"),
+        );
+        assert_call_keep_open(
+            Some("HTTP/1.1 501 Not Implemented\r\nContent-Length: 24\r\n\r\n{\"code\":\"unimplemented\"}"),
+            false,
+            true,
+            Err(Error::ControlServiceError),
+        );
+    }
+
+    // The responses that csnet's parse_response() accepts and rejects once the server has closed the connection, which
+    // is lenient where a strict parser of RFC 9112 is not (an rsnet test of the port of the parser)
+    #[test]
+    fn parse_responses_like_csnet() {
+        let parse = |response: &str| match parse_response(response.as_bytes(), true) {
+            Ok(Parsed::Complete(body)) => Ok(String::from_utf8(body).unwrap()),
+            Ok(Parsed::Incomplete) => panic!("{response:?} is complete once the connection is closed"),
+            Err(e) => Err(e),
+        };
+        let ok = |body: &str| Ok(body.to_string());
+        let invalid = Err(Error::ControlServiceResponseInvalid);
+        let error = Err(Error::ControlServiceError);
+        let cases = [
+            // The status code is the 3 bytes after "HTTP/1.x "
+            ("HTTP/1.1 200\r\nContent-Length: 5\r\n\r\nhello", ok("hello")),
+            ("HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello", ok("hello")),
+            ("HTTP/1.9 200 OK\r\nContent-Length: 5\r\n\r\nhello", ok("hello")),
+            ("HTTP/1.1 2000 OK\r\nContent-Length: 5\r\n\r\nhello", ok("hello")),
+            ("HTTP/1.1 200OK\r\nContent-Length: 5\r\n\r\nhello", ok("hello")),
+            ("HTTP/1.1 20 OK\r\nContent-Length: 5\r\n\r\nhello", error.clone()),
+            ("HTTP/1.1  200 OK\r\nContent-Length: 5\r\n\r\nhello", error.clone()),
+            ("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", error.clone()),
+            ("HTTP/2 200 OK\r\nContent-Length: 5\r\n\r\nhello", invalid.clone()),
+            ("HTTP/1.1 200 OK\nContent-Length: 5\n\nhello", invalid.clone()),
+            ("", Err(Error::ControlServiceRequestFail)),
+            // Content-Length is a number of strtoull(), followed by spaces or tabs only, and the last one counts
+            ("HTTP/1.1 200 OK\r\nContent-Length: 005\r\n\r\nhello", ok("hello")),
+            ("HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\nhello", ok("hello")),
+            ("HTTP/1.1 200 OK\r\nContent-Length:5\r\nContent-Length: 5 \t\r\n\r\nhello", ok("hello")),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 4\r\n\r\nhello", ok("hell")),
+            ("HTTP/1.1 200 OK\r\nContent-Length:   \r\n\r\nhello", ok("")),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhello", ok("hel")),
+            ("HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\nhello", invalid.clone()),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 0x5\r\n\r\nhello", invalid.clone()),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nhello", invalid.clone()),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 5 5\r\n\r\nhello", invalid.clone()),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999\r\n\r\nhello", invalid.clone()),
+            // Other headers, and lines without a colon, are ignored, so the body ends with the connection
+            ("HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nhello", ok("hello")),
+            ("HTTP/1.1 200 OK\r\nno colon\r\n\r\nhello", ok("hello")),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding:\r\n\r\nhello", ok("hello")),
+            // Any Transfer-Encoding that contains "chunked" is chunked, which overrides Content-Length
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: notchunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", ok("hello")),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n5\r\nhello\r\n0\r\n\r\n", ok("hello")),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", ok("hello")),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: , Chunked\r\n\r\nA;a=b\r\nhello, you\r\n0\r\n\r\n", ok("hello, you")),
+            ("HTTP/1.1 200 OK\r\nTRANSFER-ENCODING: chunked\r\nContent-Length: 1\r\n\r\n5 ;a\r\nhello\r\n00\r\n\r\n", ok("hello")),
+            // The size of a chunk is a hexadecimal number of strtoull(), and the rest of its line is ignored
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n 5\r\nhello\r\n0\r\n\r\n", ok("hello")),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0x5\r\nhello\r\n0\r\n\r\n", ok("hello")),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n", ok("hello")),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5x\r\nhello\r\n-0\r\n\r\n", ok("hello")),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\r\nhello\r\n0\r\n\r\n", invalid.clone()),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffff\r\nhello\r\n0\r\n\r\n", invalid.clone()),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n", invalid.clone()),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloX\r\n0\r\n\r\n", invalid.clone()),
+        ];
+        for (response, expected) in cases {
+            assert_eq!(parse(response), expected, "{response:?}");
+        }
+
+        // Before the server closes the connection, a response without its end is incomplete, even if it is not HTTP
+        for response in [
+            "this is not http",
+            "HTTP/1.1 200 OK\r\n\r\nhello",
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nhello",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n",
+        ] {
+            assert_eq!(parse_response(response.as_bytes(), false), Ok(Parsed::Incomplete), "{response:?}");
+        }
     }
 
     #[test]

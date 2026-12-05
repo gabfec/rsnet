@@ -37,11 +37,13 @@ pub struct MockReply {
     pub request: Option<Vec<u8>>,
     /// The HTTP response, `None` to close the connection without an answer.
     pub response: Option<Vec<u8>>,
+    /// Whether the server keeps the connection open after the response, until the client closes it.
+    pub keep_open: bool,
 }
 
 impl MockReply {
     pub fn new(path: &str, response: Option<Vec<u8>>) -> MockReply {
-        MockReply { path: path.to_string(), request: None, response }
+        MockReply { path: path.to_string(), request: None, response, keep_open: false }
     }
 }
 
@@ -157,6 +159,10 @@ impl MockServer {
                     let _ = conn.write_all(bad_request);
                 } else if let Some(response) = &reply.response {
                     let _ = conn.write_all(response);
+                }
+                if reply.keep_open {
+                    let mut buf = [0u8; 256];
+                    while conn.read(&mut buf).is_ok_and(|n| n > 0) {}
                 }
             }
             assert!(all_expected, "the mock server got an unexpected request");

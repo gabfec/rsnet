@@ -22,6 +22,9 @@ pub mod bootstrapper;
 pub mod grpc;
 pub mod topology_file;
 
+#[cfg(test)]
+mod mock_control_service;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -261,9 +264,10 @@ mod tests {
     use std::io::Write;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
     use std::time::Duration;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::thread;
 
+    use super::mock_control_service::{MockControlService, MockGrpcReply};
     use super::*;
     use crate::addr::AddrFamily;
     use crate::control_plane::topology::Topology;
@@ -439,52 +443,26 @@ mod tests {
 
     struct TestService {
         addr: SocketAddr,
-        requests: Arc<Mutex<Vec<proto::SegmentsRequest>>>,
-        handle: thread::JoinHandle<()>,
     }
 
-    fn start_grpc_control_service(reply: GrpcReply, connections: usize) -> TestService {
-        let (listener, addr) = loopback_listener();
-        listener.set_nonblocking(true).unwrap();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let captured = requests.clone();
-        let handle = thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            runtime.block_on(async move {
-                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                for _ in 0..connections {
-                    let (socket, _) = listener.accept().await.unwrap();
-                    let mut conn = h2::server::handshake(socket).await.unwrap();
-                    while let Some(Ok((request, mut respond))) = conn.accept().await {
-                        let mut body = request.into_body();
-                        let mut data = Vec::new();
-                        while let Some(chunk) = body.data().await {
-                            let chunk = chunk.unwrap();
-                            let _ = body.flow_control().release_capacity(chunk.len());
-                            data.extend_from_slice(&chunk);
-                        }
-                        captured.lock().unwrap().push(proto::SegmentsRequest::decode(&data[5..]).unwrap());
+    // Answers each of a number of connections with the reply, and returns the requests
+    fn start_grpc_control_service(reply: GrpcReply, connections: usize) -> (MockControlService, TestService) {
+        let mock_reply = MockGrpcReply {
+            grpc_status: reply.status,
+            message: Some(reply.message),
+            ..MockGrpcReply::new(SEGMENTS_PATH)
+        };
+        let mock = MockControlService::start(vec![mock_reply; connections]);
+        let addr = mock.addr;
+        (mock, TestService { addr })
+    }
 
-                        let response = http::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/grpc")
-                            .body(())
-                            .unwrap();
-                        let mut stream = respond.send_response(response, false).unwrap();
-                        let mut framed = vec![0u8];
-                        framed.extend_from_slice(&(reply.message.len() as u32).to_be_bytes());
-                        framed.extend_from_slice(&reply.message);
-                        stream.send_data(bytes::Bytes::from(framed), false).unwrap();
-                        let mut trailers = http::HeaderMap::new();
-                        if let Some(status) = reply.status {
-                            trailers.insert("grpc-status", status.to_string().parse().unwrap());
-                        }
-                        stream.send_trailers(trailers).unwrap();
-                    }
-                }
-            });
-        });
-        TestService { addr, requests, handle }
+    // Stops the mock control service and returns the segment requests that it got
+    fn stop(mock: MockControlService) -> Vec<proto::SegmentsRequest> {
+        let requests = mock.requests.clone();
+        mock.stop();
+        let requests = requests.lock().unwrap();
+        requests.iter().map(|r| proto::SegmentsRequest::decode(r.as_slice()).unwrap()).collect()
     }
 
     fn pb_hop_field(ingress: u64, egress: u64) -> proto::HopField {
@@ -550,16 +528,15 @@ mod tests {
 
     #[test]
     fn lookup_decodes_segments() {
-        let service = start_grpc_control_service(
+        let (mock, service) = start_grpc_control_service(
             GrpcReply { status: Some(0), message: pb_response(1, 2).encode_to_vec() },
             1,
         );
         let src = ia("1-ff00:0:111");
         let dst = ia("1-ff00:0:110");
         let segments = lookup_at(service.addr, src, dst).unwrap();
-        service.handle.join().unwrap();
+        let requests = stop(mock);
 
-        let requests = service.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0], proto::SegmentsRequest { src_isd_as: src.0, dst_isd_as: dst.0 });
 
@@ -594,67 +571,67 @@ mod tests {
 
     #[test]
     fn lookup_without_segments_is_empty() {
-        let service =
+        let (mock, service) =
             start_grpc_control_service(GrpcReply { status: Some(0), message: Vec::new() }, 1);
         let segments = lookup_at(service.addr, ia("1-ff00:0:111"), ia("1-ff00:0:110")).unwrap();
-        service.handle.join().unwrap();
+        stop(mock);
         assert!(segments.is_empty());
     }
 
     #[test]
     fn lookup_grpc_error_status() {
-        let service = start_grpc_control_service(GrpcReply { status: Some(2), message: Vec::new() }, 1);
+        let (mock, service) = start_grpc_control_service(GrpcReply { status: Some(2), message: Vec::new() }, 1);
         let err = lookup_at(service.addr, ia("1-ff00:0:111"), ia("1-ff00:0:110")).unwrap_err();
-        service.handle.join().unwrap();
+        stop(mock);
         assert_eq!(err, Error::ControlServiceError);
     }
 
     #[test]
     fn lookup_without_grpc_status() {
-        let service = start_grpc_control_service(GrpcReply { status: None, message: Vec::new() }, 1);
+        let (mock, service) = start_grpc_control_service(GrpcReply { status: None, message: Vec::new() }, 1);
         let err = lookup_at(service.addr, ia("1-ff00:0:111"), ia("1-ff00:0:110")).unwrap_err();
-        service.handle.join().unwrap();
+        stop(mock);
         assert_eq!(err, Error::ControlServiceRequestFail);
     }
 
     #[test]
     fn lookup_invalid_response() {
-        let service =
+        let (mock, service) =
             start_grpc_control_service(GrpcReply { status: Some(0), message: vec![0xff, 0xff, 0xff] }, 1);
         let err = lookup_at(service.addr, ia("1-ff00:0:111"), ia("1-ff00:0:110")).unwrap_err();
-        service.handle.join().unwrap();
+        stop(mock);
         assert_eq!(err, Error::ControlServiceResponseInvalid);
     }
 
     #[test]
     fn dst_core_check_same_isd() {
         for (key, expected) in [(3, true), (1, false), (2, false)] {
-            let service = start_grpc_control_service(
+            let (mock, service) = start_grpc_control_service(
                 GrpcReply { status: Some(0), message: pb_response(key, 1).encode_to_vec() },
                 1,
             );
             let core = dst_core_check_at(service.addr, ia("1-ff00:0:111"), ia("1-ff00:0:110")).unwrap();
-            service.handle.join().unwrap();
+            let requests = stop(mock);
             assert_eq!(core, expected);
             // The lookup is done from the wildcard of the source.
-            assert_eq!(service.requests.lock().unwrap()[0].src_isd_as, ia("1-ff00:0:111").to_wildcard().0);
+            assert_eq!(requests[0].src_isd_as, ia("1-ff00:0:111").to_wildcard().0);
         }
     }
 
     #[test]
     fn dst_core_check_same_isd_no_segments_is_core() {
-        let service = start_grpc_control_service(GrpcReply { status: Some(0), message: Vec::new() }, 1);
+        let (mock, service) = start_grpc_control_service(GrpcReply { status: Some(0), message: Vec::new() }, 1);
         let core = dst_core_check_at(service.addr, ia("1-ff00:0:111"), ia("1-ff00:0:110")).unwrap();
-        service.handle.join().unwrap();
+        stop(mock);
         assert!(core);
     }
 
     #[test]
     fn dst_core_check_different_isd() {
         for (status, expected) in [(0, Ok(true)), (2, Ok(false)), (5, Err(Error::ControlServiceError))] {
-            let service = start_grpc_control_service(GrpcReply { status: Some(status), message: Vec::new() }, 1);
+            let (mock, service) = start_grpc_control_service(GrpcReply { status: Some(status), message: Vec::new() }, 1);
             let result = dst_core_check_at(service.addr, ia("1-ff00:0:111"), ia("2-ff00:0:210"));
-            service.handle.join().unwrap();
+            stop(mock);
             assert_eq!(result, expected);
         }
     }
@@ -675,5 +652,148 @@ mod tests {
         let mut framed = vec![1u8, 0, 0, 0, 3];
         framed.extend_from_slice(&[1, 2, 3]);
         assert_eq!(grpc::decode_message(&framed).unwrap_err(), Error::ControlServiceResponseInvalid);
+    }
+
+    // ---- the requests of csnet's test_control_service.c, with the mock control service ----
+
+    const GRPC_UNKNOWN: i32 = 2;
+    const GRPC_UNAVAILABLE: i32 = 14;
+    const CORE_SEGMENT: i32 = 3;
+
+    fn segments_request(src: Ia, dst: Ia) -> Option<Vec<u8>> {
+        Some(proto::SegmentsRequest { src_isd_as: src.0, dst_isd_as: dst.0 }.encode_to_vec())
+    }
+
+    fn segments_reply(request: Option<Vec<u8>>, grpc_status: i32) -> MockGrpcReply {
+        MockGrpcReply { request, grpc_status: Some(grpc_status), ..MockGrpcReply::new(SEGMENTS_PATH) }
+    }
+
+    fn fetch(cs: &MockControlService, dst: &str) -> Result<Segments> {
+        let src = ia("1-ff00:0:111");
+        crate::control_plane::fetch_segments(&network(src, cs.addr), src, ia(dst))
+    }
+
+    fn num_segments(segments: &Segments) -> usize {
+        segments.ups.segments.len() + segments.cores.segments.len() + segments.downs.segments.len()
+    }
+
+    #[test]
+    fn fetch_segments_to_other_isd() {
+        let src = ia("1-ff00:0:111");
+        let dst = ia("2-ff00:0:211");
+        let (src_wildcard, dst_wildcard) = (src.to_wildcard(), dst.to_wildcard());
+        let cs = MockControlService::start(vec![
+            // The destination is not a core AS
+            segments_reply(segments_request(src_wildcard, dst), GRPC_UNKNOWN),
+            segments_reply(segments_request(src, src_wildcard), 0),
+            segments_reply(segments_request(src_wildcard, dst_wildcard), 0),
+            segments_reply(segments_request(dst_wildcard, dst), 0),
+        ]);
+        let segments = fetch(&cs, "2-ff00:0:211");
+        cs.stop();
+        assert_eq!(num_segments(&segments.unwrap()), 0);
+    }
+
+    #[test]
+    fn fetch_segments_to_core_as() {
+        let src = ia("1-ff00:0:111");
+        let dst = ia("1-ff00:0:120");
+        let wildcard = src.to_wildcard();
+        let response = proto::SegmentsResponse {
+            segments: vec![proto::SegmentsEntry { key: CORE_SEGMENT, value: Some(proto::Segments::default()) }],
+        };
+        let cs = MockControlService::start(vec![
+            MockGrpcReply {
+                message: Some(response.encode_to_vec()),
+                gzip: true,
+                ..segments_reply(segments_request(wildcard, dst), 0)
+            },
+            segments_reply(segments_request(src, wildcard), 0),
+            segments_reply(segments_request(wildcard, dst), 0),
+        ]);
+        let segments = fetch(&cs, "1-ff00:0:120");
+        cs.stop();
+        assert_eq!(num_segments(&segments.unwrap()), 0);
+    }
+
+    #[test]
+    fn fetch_segments_error() {
+        let cs = MockControlService::start(vec![
+            segments_reply(None, GRPC_UNKNOWN),
+            segments_reply(None, GRPC_UNAVAILABLE),
+        ]);
+        let result = fetch(&cs, "2-ff00:0:211");
+        cs.stop();
+        assert_eq!(result.unwrap_err(), Error::ControlServiceError);
+    }
+
+    #[test]
+    fn fetch_segments_control_service_gone() {
+        let cs = MockControlService::start(vec![segments_reply(None, GRPC_UNKNOWN)]);
+        let result = fetch(&cs, "2-ff00:0:211");
+        cs.stop();
+        assert_eq!(result.unwrap_err(), Error::ControlServiceConnectFail);
+    }
+
+    #[test]
+    fn fetch_segments_invalid_answer() {
+        let cs = MockControlService::start(vec![
+            segments_reply(None, GRPC_UNKNOWN),
+            MockGrpcReply { message: Some(vec![0xff, 0xff, 0xff]), ..segments_reply(None, 0) },
+        ]);
+        let result = fetch(&cs, "2-ff00:0:211");
+        cs.stop();
+        assert_eq!(result.unwrap_err(), Error::ControlServiceResponseInvalid);
+    }
+
+    #[test]
+    fn fetch_chain_of_as() {
+        use crate::control_plane::pki::cert_chain::tests::{VALID_TIME, chain, fixture};
+
+        let response = proto::ChainsResponse {
+            chains: vec![proto::Chain {
+                as_cert: fixture("ISD1-ASff00_0_133.as.crt"),
+                ca_cert: fixture("ISD1-ASff00_0_133.ca.crt"),
+            }],
+        };
+        let reply = MockGrpcReply { message: Some(response.encode_to_vec()), ..MockGrpcReply::new(CHAINS_PATH) };
+        let cs = MockControlService::start(vec![reply.clone(), reply]);
+        let net = network(ia("1-ff00:0:111"), cs.addr);
+        net.load_trcs(&format!("{}/tests/testdata/trcs", env!("CARGO_MANIFEST_DIR"))).unwrap();
+
+        let expected = chain();
+        let fetched = crate::control_plane::fetch_chain(&net, expected.ia, expected.as_cert.subject_key_id(), VALID_TIME);
+        // Another subject key ID
+        let other = crate::control_plane::fetch_chain(&net, expected.ia, &[1, 2, 3], VALID_TIME);
+        cs.stop();
+
+        assert_eq!(fetched.unwrap().ia, expected.ia);
+        assert_eq!(other.unwrap_err(), Error::CertChainUnverified);
+    }
+
+    #[test]
+    fn fetch_trc_of_isd() {
+        use crate::control_plane::pki::cert_chain::tests::fixture;
+
+        let request = proto::TrcRequest { isd: 1, base_number: 1, serial: 1 }.encode_to_vec();
+        let response = proto::TrcResponse { trc: fixture("ISD1-B1-S1.trc") }.encode_to_vec();
+        let cs = MockControlService::start(vec![
+            MockGrpcReply { request: Some(request), message: Some(response), ..MockGrpcReply::new(TRC_PATH) },
+            // The control service does not have the TRC, and answers with an empty one
+            MockGrpcReply::new(TRC_PATH),
+            // The control service does not implement the request
+            MockGrpcReply::new("/proto.control_plane.v1.TrustMaterialService/Other"),
+        ]);
+        let net = network(ia("1-ff00:0:111"), cs.addr);
+
+        let fetched = crate::control_plane::fetch_trc(&net, 1, 1, 1);
+        let missing = crate::control_plane::fetch_trc(&net, 1, 1, 2);
+        let unimplemented = crate::control_plane::fetch_trc(&net, 1, 1, 3);
+        cs.stop();
+
+        let fetched = fetched.unwrap();
+        assert_eq!((fetched.isd, fetched.base, fetched.serial), (1, 1, 1));
+        assert_eq!(missing.unwrap_err(), Error::TrcInvalid);
+        assert_eq!(unimplemented.unwrap_err(), Error::ControlServiceError);
     }
 }

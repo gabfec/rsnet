@@ -75,7 +75,7 @@ impl Network {
     /// that cannot be verified, a network without TRCs uses the path segments unverified, with a warning.
     ///
     /// The signatures of the TRCs are not verified, so the directory must come from a trusted source. TRCs that are
-    /// not valid yet are ignored. The network fetches the updates of the TRCs from the control service as it needs
+    /// not valid yet are ignored. The network fetches the updates of the TRCs from the control plane as it needs
     /// them, and verifies them against the TRCs that it has.
     pub fn load_trcs(&self, dir: &str) -> Result<()> {
         let entries = std::fs::read_dir(dir).map_err(|_| Error::FileNotFound)?;

@@ -16,12 +16,13 @@
 //!
 //! The requests that a network makes to the control plane of its local AS ([`fetch_segments`], [`fetch_chain`] and
 //! [`fetch_trc`]) are made with the API of the control plane of its topology, which implements them in its own module:
-//! the control service in [`control_service`].
+//! the control service in [`control_service`] and the endhost API in [`endhost`].
 
 pub mod network;
 pub mod path_metadata;
 pub mod topology;
 pub mod control_service;
+pub mod endhost;
 pub mod graph;
 pub mod network_trcs;
 pub mod path_fetch;

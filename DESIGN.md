@@ -133,4 +133,7 @@ src/control_plane/mod.rs                             the requests of a network t
 src/control_plane/control_service/                   the control service as the API of the control plane: its
                                                      requests (gRPC), the topology file and the bootstrapper
 src/control_plane/segment.rs                         the conversion and verification of the segments of a response
+src/control_plane/endhost/                           the endhost API as the API of the control plane: the ConnectRPC
+                                                     client over HTTP/1.1 (connectrpc.rs, std sockets), its requests
+                                                     (mod.rs) and Topology::from_endhost_api (topology_api.rs)
 ```

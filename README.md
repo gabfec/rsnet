@@ -73,6 +73,20 @@ cmake --install build-release --prefix "your installation directory"
 The installation produces `lib/libscion.a` and the headers in `include/scion`. A C application links `libscion.a`
 together with the system libraries that Rust's standard library needs: `-lpthread -ldl -lm -lresolv`.
 
+### The API of the Control Plane
+
+The function that creates the topology of the local AS chooses the API of the control plane that the library uses:
+
+- `scion_topology_from_file()` (`Topology::from_file` in Rust) uses the control service of the AS, with a topology
+  file of the AS that `scion_bootstrap()` can fetch.
+- `scion_topology_from_endhost_api()` (`Topology::from_endhost_api` in Rust) uses the
+  [SCION endhost API](https://docs.scion.org/en/latest/dev/design/endhost-api.html), which tells the library the
+  routers of the AS, with its URL, `http://<host>[:<port>][/<prefix>]` or `unix:<path>`. The library does not use TLS,
+  so the endhost API must be reached over a trusted network or a Unix socket.
+
+Only these functions refer to the code of their API, so a statically linked application contains only the APIs that it
+uses, and an application with only the endhost API does not contain the HTTP/2 client of the control service.
+
 ## Local SCION Network Setup
 
 Same as for csnet (Go 1.23 or newer is required): run `scripts/setup-network.sh` once, then start the network with

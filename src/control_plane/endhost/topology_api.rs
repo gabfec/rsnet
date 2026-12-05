@@ -1,0 +1,151 @@
+// Copyright 2026 ETH Zurich
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The topology of the endhost API: the routers of the local AS, which the endhost API lists as its underlays.
+
+use std::sync::Arc;
+
+use prost::Message;
+
+use super::EndhostApi;
+use super::connectrpc::{self, Address, Server};
+use crate::addr::AddrFamily;
+use crate::control_plane::proto;
+use crate::control_plane::topology::{BorderRouter, Topology};
+use crate::error::{Error, Result};
+use crate::ia::Ia;
+
+const LIST_UNDERLAYS_PROCEDURE: &str = "/scion.endhost.v1.UnderlayService/ListUnderlays";
+
+fn border_router_from_proto(router: &proto::Router) -> Result<BorderRouter> {
+    let addr = connectrpc::parse_address(&router.address, false, 0).map_err(|_| Error::TopologyInvalid)?;
+    Ok(BorderRouter { ifids: router.interfaces.iter().map(|&i| u64::from(i)).collect(), addr })
+}
+
+/// The topology of a local AS, or of the only local AS if `ia` is 0, from the underlays of the endhost API.
+fn topology_from_underlays(
+    response: &proto::ListUnderlaysResponse, ia: Ia, server_family: AddrFamily, server: Server,
+) -> Result<Topology> {
+    let udp = response.udp.as_ref().ok_or(Error::TopologyInvalid)?;
+
+    let mut local_ia = None;
+    for local_as in &udp.local_ases {
+        if if ia.0 == 0 { udp.local_ases.len() == 1 } else { local_as.isd_as == ia.0 } {
+            local_ia = Some(Ia(local_as.isd_as));
+        }
+    }
+    let ia = local_ia.ok_or(Error::TopologyInvalid)?;
+
+    let border_routers = udp
+        .routers
+        .iter()
+        .filter(|router| router.isd_as == ia.0)
+        .map(border_router_from_proto)
+        .collect::<Result<Vec<_>>>()?;
+
+    // The family of the routers, or else of the endhost API
+    let local_addr_family = border_routers.first().map(|br| AddrFamily::of(&br.addr.ip())).unwrap_or(server_family);
+
+    Ok(Topology {
+        ia,
+        local_core: false,
+        local_addr_family,
+        border_routers,
+        control_plane: Arc::new(EndhostApi { server }),
+    })
+}
+
+/// Creates the topology of a local AS (0 for the only one) with the endhost API at a URL.
+pub(crate) fn from_endhost_api(url: &[u8], ia: Ia) -> Result<Topology> {
+    let server = Server::new(url)?;
+
+    // 0 asks for all the local ASes
+    let request = proto::ListUnderlaysRequest { isd_as: ia.0 };
+    let response = connectrpc::call(&server, LIST_UNDERLAYS_PROCEDURE, &request.encode_to_vec())?;
+    let response = proto::ListUnderlaysResponse::decode(response.as_slice())
+        .map_err(|_| Error::ControlServiceResponseInvalid)?;
+
+    // A Unix socket is neither IPv4 nor IPv6, its topology is IPv4 like csnet's
+    let server_family = match &server.addr {
+        Address::Tcp(addr) => AddrFamily::of(&addr.ip()),
+        #[cfg(unix)]
+        Address::Unix(_) => AddrFamily::Inet,
+    };
+    topology_from_underlays(&response, ia, server_family, server)
+}
+
+impl Topology {
+    /// Creates a topology with the [SCION endhost API](https://docs.scion.org/en/latest/dev/design/endhost-api.html)
+    /// of the local AS, which tells the topology the routers of the AS. The networks of the topology fetch the paths
+    /// and the material to verify them from the endhost API.
+    ///
+    /// `url` is the URL of the endhost API, `http://<host>[:<port>][/<prefix>]` or `unix:<path>` for a Unix socket.
+    /// The host is an IPv4 address, an IPv6 address in brackets, or a name. `ia` is the local AS, or `None` if the
+    /// endhost API serves only one AS.
+    ///
+    /// Returns [`Error::NotSupported`] for an https URL, [`Error::AddrInvalid`] for another invalid URL,
+    /// [`Error::TopologyInvalid`] if the endhost API does not serve the AS, or serves several ASes and `ia` is `None`,
+    /// or another error on failure.
+    ///
+    /// The library does not use TLS, so the endhost API must be reached over a trusted network or a Unix socket.
+    pub fn from_endhost_api(url: &str, ia: Option<Ia>) -> Result<Topology> {
+        from_endhost_api(url.as_bytes(), ia.unwrap_or(Ia(0)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control_plane::endhost::mock_server::{MockReply, MockServer, underlays_response};
+
+    const LIST_UNDERLAYS_PATH: &str = "/api/scion.endhost.v1.UnderlayService/ListUnderlays";
+
+    fn ia(s: &str) -> Ia {
+        Ia::parse(s).unwrap()
+    }
+
+    // Creates a topology from a mock server that answers with the underlays
+    fn create_topology(ia: Option<Ia>, two_local_ases: bool) -> Result<Topology> {
+        let reply = MockReply::new(LIST_UNDERLAYS_PATH, Some(underlays_response(two_local_ases)));
+        let mock = MockServer::start(vec![reply], false);
+        let result = Topology::from_endhost_api(&mock.url, ia);
+        mock.stop();
+        result
+    }
+
+    #[test]
+    fn topology_of_the_only_local_as() {
+        let topology = create_topology(None, false).unwrap();
+
+        assert_eq!(topology.local_ia(), ia("1-ff00:0:111"));
+        assert_eq!(topology.local_addr_family, AddrFamily::Inet);
+        assert_eq!(topology.next_underlay_hop(2).unwrap(), "192.0.2.1:30042".parse().unwrap());
+        // The router of the other AS is not a next hop
+        assert_eq!(topology.next_underlay_hop(3).unwrap_err(), Error::TopologyInvalid);
+    }
+
+    #[test]
+    fn topology_of_one_of_several_local_ases() {
+        let topology = create_topology(Some(ia("1-ff00:0:112")), true).unwrap();
+
+        assert_eq!(topology.local_ia(), ia("1-ff00:0:112"));
+        assert_eq!(topology.local_addr_family, AddrFamily::Inet6);
+    }
+
+    #[test]
+    fn topology_needs_a_local_as() {
+        assert_eq!(create_topology(None, true).unwrap_err(), Error::TopologyInvalid);
+        assert_eq!(create_topology(Some(ia("1-ff00:0:113")), false).unwrap_err(), Error::TopologyInvalid);
+    }
+}

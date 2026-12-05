@@ -38,7 +38,8 @@ pub struct BorderRouter {
 /// A topology context in SCION. Contains information about how to reach the SCION infrastructure.
 ///
 /// The function that creates a topology chooses the API of the control plane of the local AS that the networks of the
-/// topology use: [`Topology::from_file`] the control service with a topology file.
+/// topology use: [`Topology::from_file`] the control service with a topology file, [`Topology::from_endhost_api`] the
+/// endhost API.
 #[derive(Clone, Debug)]
 pub struct Topology {
     pub ia: Ia,

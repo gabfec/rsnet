@@ -101,13 +101,13 @@ pub enum Error {
     PermissionDenied = -38,
     /// The control message is not implemented by the library.
     ControlMsgNotImplemented = -39,
-    /// The connection to the control service could not be established.
+    /// The connection to the control plane (the control service or the endhost API) could not be established.
     ControlServiceConnectFail = -40,
-    /// The request to the control service failed, or the control service did not answer it.
+    /// The request to the control plane failed, or the control plane did not answer it.
     ControlServiceRequestFail = -41,
-    /// The response of the control service could not be decoded.
+    /// The response of the control plane could not be decoded.
     ControlServiceResponseInvalid = -42,
-    /// The control service answered the request with an error.
+    /// The control plane answered the request with an error.
     ControlServiceError = -43,
     /// The TLS setup failed, e.g. an invalid CA certificate (QUIC).
     TlsSetupFail = -44,
@@ -251,10 +251,10 @@ impl Error {
             NotSupported => c"not supported",
             PermissionDenied => c"permission denied",
             ControlMsgNotImplemented => c"control message not implemented",
-            ControlServiceConnectFail => c"could not connect to the control service",
-            ControlServiceRequestFail => c"request to the control service failed",
-            ControlServiceResponseInvalid => c"invalid response of the control service",
-            ControlServiceError => c"control service error",
+            ControlServiceConnectFail => c"could not connect to the control plane",
+            ControlServiceRequestFail => c"request to the control plane failed",
+            ControlServiceResponseInvalid => c"invalid response of the control plane",
+            ControlServiceError => c"control plane error",
             TlsSetupFail => c"TLS setup failed",
             QuicHandshakeFail => c"QUIC handshake failed",
             QuicClosed => c"QUIC connection closed",

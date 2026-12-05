@@ -17,6 +17,7 @@
 use std::ffi::{CStr, c_char, c_int};
 use std::sync::Arc;
 
+use crate::control_plane::endhost;
 use crate::control_plane::topology::Topology;
 use crate::error::{Error, to_code};
 use crate::ia::Ia;
@@ -24,7 +25,8 @@ use crate::ia::Ia;
 /// Borrows the topology behind a C `struct scion_topology *` as an `Arc` (the reference count is increased).
 ///
 /// # Safety
-/// `topology` must be a pointer returned by `scion_topology_from_file` that was not freed.
+/// `topology` must be a pointer returned by `scion_topology_from_file` or `scion_topology_from_endhost_api` that was
+/// not freed.
 pub(crate) unsafe fn arc_from_raw(topology: *const Topology) -> Arc<Topology> {
     // SAFETY: guaranteed by the caller; the strong count is incremented for the new Arc.
     unsafe {
@@ -47,6 +49,31 @@ pub unsafe extern "C" fn scion_topology_from_file(topology: *mut *mut Topology, 
     let path = unsafe { CStr::from_ptr(path) };
     let Ok(path) = path.to_str() else { return Error::FileNotFound.code() };
     match Topology::from_file(path) {
+        Ok(topo) => {
+            // SAFETY: topology is writable according to the contract.
+            unsafe { *topology = Arc::into_raw(Arc::new(topo)) as *mut Topology };
+            0
+        }
+        Err(e) => to_code(Err(e)),
+    }
+}
+
+/// Initializes a topology with the endhost API of the local AS, which tells the topology the routers of the AS.
+///
+/// # Safety
+/// `topology` must be writable and `url` a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scion_topology_from_endhost_api(
+    topology: *mut *mut Topology, url: *const c_char, ia: u64,
+) -> c_int {
+    debug_assert!(!topology.is_null());
+    debug_assert!(!url.is_null());
+    if url.is_null() {
+        return Error::AddrInvalid.code();
+    }
+    // SAFETY: url is a valid C string according to the contract.
+    let url = unsafe { CStr::from_ptr(url) };
+    match endhost::from_endhost_api(url.to_bytes(), Ia(ia)) {
         Ok(topo) => {
             // SAFETY: topology is writable according to the contract.
             unsafe { *topology = Arc::into_raw(Arc::new(topo)) as *mut Topology };

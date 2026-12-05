@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include "scion/scion.h"
+#include "scion/scion_topology.h"
 #include "socket_fixture.h"
 
 // The tests only use loopback sockets in the local AS. A path within the local AS is empty, so it is created without a

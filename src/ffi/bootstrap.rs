@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! C API: bootstrapping.
+//! C API: bootstrapping (`scion_topology.h`).
 
 use std::ffi::{CStr, c_char, c_int};
 

@@ -15,8 +15,10 @@
 //! The local topology: how to reach the SCION infrastructure of the local AS.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use crate::addr::AddrFamily;
+use crate::control_plane::ControlPlane;
 use crate::control_plane::path_metadata::IfId;
 use crate::error::{Error, Result};
 use crate::ia::Ia;
@@ -34,20 +36,28 @@ pub struct BorderRouter {
 }
 
 /// A topology context in SCION. Contains information about how to reach the SCION infrastructure.
+///
+/// The function that creates a topology chooses the API of the control plane of the local AS that the networks of the
+/// topology use: [`Topology::from_file`] the control service with a topology file.
 #[derive(Clone, Debug)]
 pub struct Topology {
     pub ia: Ia,
     pub local_core: bool,
-    /// The address of the control service.
-    pub cs_addr: SocketAddr,
     pub local_addr_family: AddrFamily,
     pub border_routers: Vec<BorderRouter>,
+    /// The API of the control plane of the local AS.
+    pub(crate) control_plane: Arc<dyn ControlPlane>,
 }
 
 impl Topology {
     /// The IA of the local AS.
     pub fn local_ia(&self) -> Ia {
         self.ia
+    }
+
+    /// The address of the control service, if it is the API of the control plane of the topology.
+    pub fn control_service_addr(&self) -> Option<SocketAddr> {
+        self.control_plane.control_service_addr()
     }
 
     /// Whether the local AS is a core AS.

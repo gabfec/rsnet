@@ -20,6 +20,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::addr::AddrFamily;
+use crate::control_plane::control_service::ControlService;
 use crate::control_plane::path_metadata::IfId;
 use crate::control_plane::topology::{BorderRouter, Topology};
 use crate::error::{Error, Result};
@@ -64,7 +65,8 @@ fn parse_border_routers(value: Option<&Value>) -> Result<Vec<BorderRouter>> {
 }
 
 impl Topology {
-    /// Loads a topology from a topology file (`topology.json`).
+    /// Loads a topology from a topology file (`topology.json`). The networks of the topology use the control service
+    /// of the local AS as the API of the control plane.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Topology> {
         let contents = std::fs::read(path.as_ref()).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => Error::FileNotFound,
@@ -94,7 +96,7 @@ impl Topology {
         let local_addr_family = AddrFamily::of(&cs_addr.ip());
         let border_routers = parse_border_routers(root.get("border_routers"))?;
 
-        Ok(Topology { ia, local_core, cs_addr, local_addr_family, border_routers })
+        Ok(Topology { ia, local_core, local_addr_family, border_routers, control_plane: ControlService::new(cs_addr) })
     }
 }
 
@@ -121,7 +123,7 @@ mod tests {
         assert_eq!(topo.local_ia(), Ia::parse("1-ff00:0:111").unwrap());
         assert!(!topo.is_local_as_core());
         assert_eq!(topo.border_routers.len(), 1);
-        assert_eq!(topo.cs_addr, "127.0.0.1:31000".parse().unwrap());
+        assert_eq!(topo.control_service_addr(), Some("127.0.0.1:31000".parse().unwrap()));
 
         assert_eq!(topo.next_underlay_hop(1).unwrap(), "127.0.0.2:31002".parse().unwrap());
         assert!(topo.next_underlay_hop(INTERFACE_ANY).is_ok());

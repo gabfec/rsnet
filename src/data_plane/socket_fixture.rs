@@ -40,9 +40,9 @@ pub(crate) fn topology_with_border_routers(border_routers: Vec<BorderRouter>) ->
     Topology {
         ia: Ia::parse("1-ff00:0:110").unwrap(),
         local_core: false,
-        cs_addr: "127.0.0.1:30252".parse().unwrap(),
         local_addr_family: AddrFamily::Inet,
         border_routers,
+        control_plane: crate::control_plane::control_service::ControlService::new("127.0.0.1:30252".parse().unwrap()),
     }
 }
 

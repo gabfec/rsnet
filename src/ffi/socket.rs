@@ -466,9 +466,9 @@ mod tests {
         Network::new(Arc::new(Topology {
             ia: Ia::parse("1-ff00:0:110").unwrap(),
             local_core: false,
-            cs_addr: "127.0.0.1:30252".parse().unwrap(),
             local_addr_family: AddrFamily::Inet,
             border_routers: vec![BorderRouter { ifids: vec![1], addr: "127.0.0.1:30042".parse().unwrap() }],
+            control_plane: crate::control_plane::control_service::ControlService::new("127.0.0.1:30252".parse().unwrap()),
         }))
     }
 

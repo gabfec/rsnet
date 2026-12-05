@@ -550,9 +550,9 @@ mod tests {
         Topology {
             ia: local_ia,
             local_core: false,
-            cs_addr: addr,
             local_addr_family: AddrFamily::Inet,
             border_routers: vec![BorderRouter { ifids: vec![ifid], addr }],
+            control_plane: crate::control_plane::control_service::ControlService::new(addr),
         }
     }
 

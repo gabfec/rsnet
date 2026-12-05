@@ -22,22 +22,38 @@ pub mod bootstrapper;
 pub mod grpc;
 pub mod topology_file;
 
+use std::net::SocketAddr;
+use std::sync::Arc;
+
 use prost::Message;
 
 use crate::common::path_segment::SegmentType;
-use crate::control_plane::Segments;
+use crate::control_plane::{ControlPlane, Segments};
 use crate::control_plane::network::Network;
 use crate::control_plane::pki::cert_chain::CertChain;
 use crate::control_plane::pki::trc::Trc;
 use crate::control_plane::proto;
 use crate::control_plane::segment::{SegmentList, segments_from_proto};
-use crate::control_plane::topology::Topology;
 use crate::error::{Error, Result};
 use crate::ia::Ia;
 
 const SEGMENTS_PATH: &str = "/proto.control_plane.v1.SegmentLookupService/Segments";
 const CHAINS_PATH: &str = "/proto.control_plane.v1.TrustMaterialService/Chains";
 const TRC_PATH: &str = "/proto.control_plane.v1.TrustMaterialService/TRC";
+
+/// The control service of the local AS at an address, which the topology of a topology file has as the API of the
+/// control plane.
+#[derive(Debug)]
+pub(crate) struct ControlService {
+    addr: SocketAddr,
+}
+
+impl ControlService {
+    /// The control service at an address, as the API of the control plane of a topology.
+    pub(crate) fn new(addr: SocketAddr) -> Arc<dyn ControlPlane> {
+        Arc::new(ControlService { addr })
+    }
+}
 
 /// The gRPC status code `UNKNOWN`, which the control service returns if there is no segment to a non-core AS.
 const GRPC_STATUS_UNKNOWN: i32 = 2;
@@ -126,14 +142,14 @@ fn grpc_status_to_error(status: Option<i32>) -> Error {
     }
 }
 
-/// Calls a method of the control service of a topology with a request.
-fn request(topology: &Topology, path: &str, request: &impl Message) -> Result<grpc::Response> {
-    grpc::unary_call(topology.cs_addr, path, &request.encode_to_vec())
+/// Calls a method of the control service with a request.
+fn request(cs_addr: SocketAddr, path: &str, request: &impl Message) -> Result<grpc::Response> {
+    grpc::unary_call(cs_addr, path, &request.encode_to_vec())
 }
 
-/// Calls a method of the control service of a topology, and decodes its answer if the call succeeded.
-fn call<R: Message + Default>(topology: &Topology, path: &str, req: &impl Message) -> Result<R> {
-    let response = request(topology, path, req)?;
+/// Calls a method of the control service, and decodes its answer if the call succeeded.
+fn call<R: Message + Default>(cs_addr: SocketAddr, path: &str, req: &impl Message) -> Result<R> {
+    let response = request(cs_addr, path, req)?;
     match response.status {
         Some(0) => R::decode(response.message.as_slice()).map_err(|_| Error::ControlServiceResponseInvalid),
         status => Err(grpc_status_to_error(status)),
@@ -142,9 +158,9 @@ fn call<R: Message + Default>(topology: &Topology, path: &str, req: &impl Messag
 
 /// Looks up the path segments from a source AS to a destination AS at the control service of the local AS. If the
 /// network has TRCs, the segments that cannot be verified against them are left out.
-fn path_segments_lookup(network: &Network, src: Ia, dst: Ia) -> Result<SegmentList> {
+fn path_segments_lookup(cs_addr: SocketAddr, network: &Network, src: Ia, dst: Ia) -> Result<SegmentList> {
     let req = proto::SegmentsRequest { src_isd_as: src.0, dst_isd_as: dst.0 };
-    let response: proto::SegmentsResponse = call(&network.topology, SEGMENTS_PATH, &req)?;
+    let response: proto::SegmentsResponse = call(cs_addr, SEGMENTS_PATH, &req)?;
 
     // The response has the segments of one type
     let Some(entry) = response.segments.first() else {
@@ -166,10 +182,10 @@ fn path_segments_lookup(network: &Network, src: Ia, dst: Ia) -> Result<SegmentLi
 ///    AS, else it is not.
 /// 2. `src` and `dst` are in the same ISD: a direct lookup `wildcard(src)->dst` should always succeed. If the type of
 ///    the segments is core, `dst` is a core AS, otherwise it is not. If there are no segments, `dst` is a core AS.
-fn dst_core_check(topology: &Topology, src: Ia, dst: Ia) -> Result<bool> {
+fn dst_core_check(cs_addr: SocketAddr, src: Ia, dst: Ia) -> Result<bool> {
     let single_isd = src.isd() == dst.isd();
     let req = proto::SegmentsRequest { src_isd_as: src.to_wildcard().0, dst_isd_as: dst.0 };
-    let response = request(topology, SEGMENTS_PATH, &req)?;
+    let response = request(cs_addr, SEGMENTS_PATH, &req)?;
 
     if single_isd {
         if response.status != Some(0) {
@@ -193,50 +209,50 @@ fn dst_core_check(topology: &Topology, src: Ia, dst: Ia) -> Result<bool> {
     }
 }
 
-/// Fetches the up, core and down path segments of the paths from a source AS to another destination AS from the
-/// control service, see [`crate::control_plane::fetch_segments`].
-pub fn fetch_segments(network: &Network, src: Ia, dst: Ia) -> Result<Segments> {
-    let topology = &*network.topology;
-    let src_is_core = topology.is_local_as_core();
-    let dst_is_core = dst_core_check(topology, src, dst)?;
-    let split = split_segments(src, src_is_core, dst, dst_is_core)?;
+impl ControlPlane for ControlService {
+    fn fetch_segments(&self, network: &Network, src: Ia, dst: Ia) -> Result<Segments> {
+        let src_is_core = network.topology.is_local_as_core();
+        let dst_is_core = dst_core_check(self.addr, src, dst)?;
+        let split = split_segments(src, src_is_core, dst, dst_is_core)?;
 
-    let lookup = |request: Option<(Ia, Ia)>| match request {
-        Some((from, to)) => path_segments_lookup(network, from, to),
-        None => Ok(SegmentList::empty(SegmentType::Unspecified)),
-    };
-    let ups = lookup(split.up)?;
-    let cores = lookup(split.core)?;
-    let downs = lookup(split.down)?;
-    Ok(Segments { ups, cores, downs })
-}
-
-/// Fetches the certificate chains of an AS with a subject key ID from the control service, see
-/// [`crate::control_plane::fetch_chain`].
-pub fn fetch_chain(network: &Network, ia: Ia, subject_key_id: &[u8], now: i64) -> Result<CertChain> {
-    let req = proto::ChainsRequest {
-        isd_as: ia.0,
-        subject_key_id: subject_key_id.to_vec(),
-        date: Some(proto::Timestamp { seconds: now, nanos: 0 }),
-    };
-    let response: proto::ChainsResponse = call(&network.topology, CHAINS_PATH, &req)?;
-    response
-        .chains
-        .iter()
-        .filter_map(|c| CertChain::parse(&c.as_cert, &c.ca_cert).ok())
-        .find(|chain| network.verify_requested_chain(chain, ia, subject_key_id, now).is_ok())
-        .ok_or(Error::CertChainUnverified)
-}
-
-/// Fetches a TRC from the control service, see [`crate::control_plane::fetch_trc`].
-pub fn fetch_trc(network: &Network, isd: u16, base: u64, serial: u64) -> Result<Trc> {
-    let req = proto::TrcRequest { isd: u32::from(isd), base_number: base, serial };
-    let response: proto::TrcResponse = call(&network.topology, TRC_PATH, &req)?;
-    // The control service answers with an empty TRC if it does not have the TRC
-    if response.trc.is_empty() {
-        return Err(Error::TrcInvalid);
+        let lookup = |request: Option<(Ia, Ia)>| match request {
+            Some((from, to)) => path_segments_lookup(self.addr, network, from, to),
+            None => Ok(SegmentList::empty(SegmentType::Unspecified)),
+        };
+        let ups = lookup(split.up)?;
+        let cores = lookup(split.core)?;
+        let downs = lookup(split.down)?;
+        Ok(Segments { ups, cores, downs })
     }
-    Trc::parse(&response.trc)
+
+    fn fetch_chain(&self, network: &Network, ia: Ia, subject_key_id: &[u8], now: i64) -> Result<CertChain> {
+        let req = proto::ChainsRequest {
+            isd_as: ia.0,
+            subject_key_id: subject_key_id.to_vec(),
+            date: Some(proto::Timestamp { seconds: now, nanos: 0 }),
+        };
+        let response: proto::ChainsResponse = call(self.addr, CHAINS_PATH, &req)?;
+        response
+            .chains
+            .iter()
+            .filter_map(|c| CertChain::parse(&c.as_cert, &c.ca_cert).ok())
+            .find(|chain| network.verify_requested_chain(chain, ia, subject_key_id, now).is_ok())
+            .ok_or(Error::CertChainUnverified)
+    }
+
+    fn fetch_trc(&self, _network: &Network, isd: u16, base: u64, serial: u64) -> Result<Trc> {
+        let req = proto::TrcRequest { isd: u32::from(isd), base_number: base, serial };
+        let response: proto::TrcResponse = call(self.addr, TRC_PATH, &req)?;
+        // The control service answers with an empty TRC if it does not have the TRC
+        if response.trc.is_empty() {
+            return Err(Error::TrcInvalid);
+        }
+        Trc::parse(&response.trc)
+    }
+
+    fn control_service_addr(&self) -> Option<SocketAddr> {
+        Some(self.addr)
+    }
 }
 
 #[cfg(test)]
@@ -250,6 +266,7 @@ mod tests {
 
     use super::*;
     use crate::addr::AddrFamily;
+    use crate::control_plane::topology::Topology;
     use crate::common::path_segment::SegmentInfo;
     use crate::control_plane::path_metadata::LinkType;
 
@@ -262,18 +279,18 @@ mod tests {
         Network::new(Arc::new(Topology {
             ia: local_ia,
             local_core: false,
-            cs_addr,
             local_addr_family: AddrFamily::Inet,
             border_routers: Vec::new(),
+            control_plane: ControlService::new(cs_addr),
         }))
     }
 
     fn lookup_at(cs_addr: SocketAddr, src: Ia, dst: Ia) -> Result<Vec<crate::common::path_segment::PathSegment>> {
-        path_segments_lookup(&network(src, cs_addr), src, dst).map(|list| list.segments)
+        path_segments_lookup(cs_addr, &network(src, cs_addr), src, dst).map(|list| list.segments)
     }
 
     fn dst_core_check_at(cs_addr: SocketAddr, src: Ia, dst: Ia) -> Result<bool> {
-        dst_core_check(&network(src, cs_addr).topology, src, dst)
+        dst_core_check(cs_addr, src, dst)
     }
 
     #[test]
@@ -373,7 +390,7 @@ mod tests {
     fn assert_requests_fail(addr: SocketAddr, expected: Error) {
         let src = ia("1-ff00:0:111");
         let net = network(src, addr);
-        assert_eq!(fetch_segments(&net, src, ia("1-ff00:0:112")).unwrap_err(), expected);
+        assert_eq!(crate::control_plane::fetch_segments(&net, src, ia("1-ff00:0:112")).unwrap_err(), expected);
     }
 
     #[test]

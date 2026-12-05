@@ -176,6 +176,12 @@ pub fn parse_address(s: &[u8], allow_names: bool, default_port: u16) -> Result<S
     Ok(lookup(s, allow_names, default_port)?[0])
 }
 
+/// Whether a part of an http URL can be sent as it is, in the request line or the Host header: the library does not
+/// support a query, a fragment or user information, and the characters of a URL are visible and not spaces.
+fn is_valid_url_part(s: &[u8], authority: bool) -> bool {
+    s.iter().all(|&c| c > b' ' && c != 0x7f && c != b'?' && c != b'#' && !(authority && c == b'@'))
+}
+
 /// Whether a byte string starts with a prefix.
 fn starts_with(s: &[u8], prefix: &str) -> bool {
     s.starts_with(prefix.as_bytes())
@@ -183,7 +189,8 @@ fn starts_with(s: &[u8], prefix: &str) -> bool {
 
 impl Server {
     /// Sets up a server from a URL of the form `http://<host>[:<port>][/<prefix>]` or `unix:<path>`. The host is an IP
-    /// address, an IPv6 address in brackets, or a name, which is looked up. Returns [`Error::NotSupported`] for an
+    /// address, an IPv6 address in brackets, or a name, which is looked up, and the URL has no user information, query
+    /// or fragment, and no spaces or control characters. Returns [`Error::NotSupported`] for an
     /// https URL, [`Error::AddrInvalid`] for another invalid URL, and [`Error::ControlServiceConnectFail`] if the name
     /// has no address or cannot be looked up.
     pub fn new(url: &[u8]) -> Result<Server> {
@@ -218,6 +225,9 @@ impl Server {
         };
         let slash = rest.iter().position(|&c| c == b'/').unwrap_or(rest.len());
         let (authority, prefix) = rest.split_at(slash);
+        if !is_valid_url_part(authority, true) || !is_valid_url_part(prefix, false) {
+            return Err(Error::AddrInvalid);
+        }
         let addr = parse_address(authority, true, HTTP_PORT)?;
 
         // The prefix of the paths, without a trailing slash
@@ -455,6 +465,30 @@ mod tests {
         assert_eq!(server("https://10.0.0.1").unwrap_err(), Error::NotSupported);
         for url in ["ftp://10.0.0.1", "http://10.0.0.1:65536", "http://[::1", "http://", "unix:"] {
             assert_eq!(server(url).unwrap_err(), Error::AddrInvalid, "{url}");
+        }
+    }
+
+    // A URL without a query, a fragment, user information, spaces or control characters, which the request would
+    // contain
+    #[test]
+    fn server_init_invalid_characters() {
+        let invalid = [
+            "http://10.0.0.1/api?x=1",
+            "http://10.0.0.1/api#f",
+            "http://10.0.0.1/a b",
+            "http://10.0.0.1/a\tb",
+            "http://10.0.0.1/a\r\nX-Injected: 1",
+            "http://10.0.0.1/a\x7f",
+            "http://10.0.0.1:80?x=1",
+            "http://10.0.0.1:80#f",
+            "http://user@10.0.0.1:80",
+            "http://csnet.invalid?x=1",
+            "http://csnet.invalid#f",
+            "http://csnet .invalid",
+            "http://csnet.invalid\r\nX-Injected: 1",
+        ];
+        for url in invalid {
+            assert_eq!(server(url).unwrap_err(), Error::AddrInvalid, "{url:?}");
         }
     }
 

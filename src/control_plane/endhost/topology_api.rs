@@ -95,8 +95,9 @@ impl Topology {
     /// endhost API serves only one AS.
     ///
     /// Returns [`Error::NotSupported`] for an https URL, [`Error::AddrInvalid`] for another invalid URL,
-    /// [`Error::TopologyInvalid`] if the endhost API does not serve the AS, or serves several ASes and `ia` is `None`,
-    /// or another error on failure.
+    /// [`Error::ControlServiceConnectFail`] if the name of the host has no address, cannot be looked up (for example
+    /// without a DNS server), or the endhost API cannot be reached, [`Error::TopologyInvalid`] if the endhost API does
+    /// not serve the AS, or serves several ASes and `ia` is `None`, or another error on failure.
     ///
     /// The library does not use TLS, so the endhost API must be reached over a trusted network or a Unix socket.
     pub fn from_endhost_api(url: &str, ia: Option<Ia>) -> Result<Topology> {

@@ -103,19 +103,26 @@ fn strtoull(s: &[u8], base: u32) -> (u64, usize) {
     }
 }
 
-/// Looks up a host and a port: an IP address if names are not allowed, else also a name.
+/// Looks up a host and a port: an IP address if names are not allowed, else also a name. A failed lookup of a name is
+/// [`Error::ControlServiceConnectFail`]: a name that cannot be looked up now is not invalid, as it might resolve later.
+/// csnet reports `EAI_MEMORY` as [`Error::MemAllocFail`], which the standard library does not tell apart.
 fn lookup(host: &[u8], port: u16, allow_names: bool) -> Result<SocketAddr> {
-    let host = std::str::from_utf8(host).map_err(|_| Error::AddrInvalid)?;
     if !allow_names {
+        let host = std::str::from_utf8(host).map_err(|_| Error::AddrInvalid)?;
         let ip: IpAddr = host.parse().map_err(|_| Error::AddrInvalid)?;
         return Ok(SocketAddr::new(ip, port));
     }
-    (host, port).to_socket_addrs().ok().and_then(|mut addrs| addrs.next()).ok_or(Error::AddrInvalid)
+    // A name that is not UTF-8 has no address
+    let host = std::str::from_utf8(host).map_err(|_| Error::ControlServiceConnectFail)?;
+    let mut addrs = (host, port).to_socket_addrs().map_err(|_| Error::ControlServiceConnectFail)?;
+    // getaddrinfo() has at least one address, or fails with EAI_NONAME
+    addrs.next().ok_or(Error::ControlServiceConnectFail)
 }
 
 /// Parses an address of the form `<host>[:<port>]`, where the host is an IP address, an IPv6 address in brackets, or
 /// if names are allowed a name, which is looked up. Without a port, which only an address with names may leave out,
-/// the default port is used. Returns [`Error::AddrInvalid`] if the address is invalid or the name has no address.
+/// the default port is used. Returns [`Error::AddrInvalid`] if the address is invalid, and
+/// [`Error::ControlServiceConnectFail`] if the name has no address or cannot be looked up.
 pub fn parse_address(s: &[u8], allow_names: bool, default_port: u16) -> Result<SocketAddr> {
     let invalid = Error::AddrInvalid;
 
@@ -164,7 +171,8 @@ fn starts_with(s: &[u8], prefix: &str) -> bool {
 impl Server {
     /// Sets up a server from a URL of the form `http://<host>[:<port>][/<prefix>]` or `unix:<path>`. The host is an IP
     /// address, an IPv6 address in brackets, or a name, which is looked up. Returns [`Error::NotSupported`] for an
-    /// https URL, and [`Error::AddrInvalid`] for another invalid URL.
+    /// https URL, [`Error::AddrInvalid`] for another invalid URL, and [`Error::ControlServiceConnectFail`] if the name
+    /// has no address or cannot be looked up.
     pub fn new(url: &[u8]) -> Result<Server> {
         if starts_with(url, "https://") {
             return Err(Error::NotSupported);
@@ -435,6 +443,17 @@ mod tests {
         for url in ["ftp://10.0.0.1", "http://10.0.0.1:65536", "http://[::1", "http://", "unix:"] {
             assert_eq!(server(url).unwrap_err(), Error::AddrInvalid, "{url}");
         }
+    }
+
+    // A name that cannot be looked up is a valid address of a server that cannot be reached, for now
+    #[test]
+    fn server_init_unknown_name() {
+        // The top-level domain invalid has no names, see RFC 2606
+        assert_eq!(server("http://csnet.invalid:8080").unwrap_err(), Error::ControlServiceConnectFail);
+        assert_eq!(
+            crate::control_plane::topology::Topology::from_endhost_api("http://csnet.invalid", None).unwrap_err(),
+            Error::ControlServiceConnectFail
+        );
     }
 
     // The routers of the endhost API have addresses with an IP and a port

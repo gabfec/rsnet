@@ -103,64 +103,77 @@ fn strtoull(s: &[u8], base: u32) -> (u64, usize) {
     }
 }
 
-/// Looks up a host and a port: an IP address if names are not allowed, else also a name. A failed lookup of a name is
-/// [`Error::ControlServiceConnectFail`]: a name that cannot be looked up now is not invalid, as it might resolve later.
-/// csnet reports `EAI_MEMORY` as [`Error::MemAllocFail`], which the standard library does not tell apart.
-fn lookup(host: &[u8], port: u16, allow_names: bool) -> Result<SocketAddr> {
-    if !allow_names {
-        let host = std::str::from_utf8(host).map_err(|_| Error::AddrInvalid)?;
-        let ip: IpAddr = host.parse().map_err(|_| Error::AddrInvalid)?;
-        return Ok(SocketAddr::new(ip, port));
+/// Parses a port of 1 to 5 digits, from 1 to 65535.
+fn parse_port(s: &[u8]) -> Option<u16> {
+    if s.is_empty() || s.len() > "65535".len() || !s.iter().all(u8::is_ascii_digit) {
+        return None;
     }
-    // A name that is not UTF-8 has no address
-    let host = std::str::from_utf8(host).map_err(|_| Error::ControlServiceConnectFail)?;
-    let mut addrs = (host, port).to_socket_addrs().map_err(|_| Error::ControlServiceConnectFail)?;
-    // getaddrinfo() has at least one address, or fails with EAI_NONAME
-    addrs.next().ok_or(Error::ControlServiceConnectFail)
+    let value = s.iter().fold(0u32, |value, &c| value * 10 + u32::from(c - b'0'));
+    u16::try_from(value).ok().filter(|&port| port != 0)
 }
 
-/// Parses an address of the form `<host>[:<port>]`, where the host is an IP address, an IPv6 address in brackets, or
-/// if names are allowed a name, which is looked up. Without a port, which only an address with names may leave out,
-/// the default port is used. Returns [`Error::AddrInvalid`] if the address is invalid, and
-/// [`Error::ControlServiceConnectFail`] if the name has no address or cannot be looked up.
-pub fn parse_address(s: &[u8], allow_names: bool, default_port: u16) -> Result<SocketAddr> {
+/// Looks up the addresses of `<host>[:<port>]`, see [`parse_address`].
+///
+/// A host in brackets is an IPv6 address, and a host that is not a name is an IPv4 address, which does not parse
+/// with [`Error::AddrInvalid`]. A failed lookup of a name is [`Error::ControlServiceConnectFail`]: a name that cannot
+/// be looked up now is not invalid, as it might resolve later. csnet reports `EAI_MEMORY` as [`Error::MemAllocFail`],
+/// which the standard library does not tell apart.
+fn lookup(s: &[u8], allow_names: bool, default_port: u16) -> Result<Vec<SocketAddr>> {
     let invalid = Error::AddrInvalid;
 
-    // The host is either in brackets, or ends at the last colon
-    let (host, port) = if s.first() == Some(&b'[') {
+    // The host is either an IPv6 address in brackets, or ends at the colon before the port
+    let bracketed = s.first() == Some(&b'[');
+    let (host, port) = if bracketed {
         let end = s.iter().position(|&c| c == b']').ok_or(invalid)?;
-        let rest = &s[end + 1..];
-        let port = match rest.split_first() {
+        let port = match s[end + 1..].split_first() {
             None => None,
             Some((b':', port)) => Some(port),
             Some(_) => return Err(invalid),
         };
         (&s[1..end], port)
     } else {
-        match s.iter().rposition(|&c| c == b':') {
+        // An IPv6 address without brackets has several colons, and is not valid, as its port is ambiguous
+        match s.iter().position(|&c| c == b':') {
             Some(colon) => (&s[..colon], Some(&s[colon + 1..])),
             None => (s, None),
         }
     };
 
-    if host.is_empty()
-        || host.len() > MAX_HOST_LEN
-        || port.is_some_and(|p| p.is_empty() || p.len() >= "65535".len() + 1)
-        || (port.is_none() && !allow_names)
-    {
+    let port = match port {
+        None if allow_names => default_port,
+        None => return Err(invalid),
+        Some(port) => parse_port(port).ok_or(invalid)?,
+    };
+    if host.is_empty() || host.len() > MAX_HOST_LEN {
         return Err(invalid);
     }
-    let port = match port {
-        None => default_port,
-        Some(port) => {
-            let (value, parsed) = strtoull(port, 10);
-            if parsed != port.len() || value > u64::from(u16::MAX) {
-                return Err(invalid);
-            }
-            value as u16
-        }
-    };
-    lookup(host, port, allow_names)
+
+    if bracketed || !allow_names {
+        let host = std::str::from_utf8(host).map_err(|_| invalid)?;
+        let ip: IpAddr = if bracketed {
+            IpAddr::V6(host.parse().map_err(|_| invalid)?)
+        } else {
+            IpAddr::V4(host.parse().map_err(|_| invalid)?)
+        };
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    // A name that is not UTF-8 has no address
+    let host = std::str::from_utf8(host).map_err(|_| Error::ControlServiceConnectFail)?;
+    let addrs: Vec<SocketAddr> =
+        (host, port).to_socket_addrs().map_err(|_| Error::ControlServiceConnectFail)?.collect();
+    // getaddrinfo() has at least one address, or fails with EAI_NONAME
+    if addrs.is_empty() {
+        return Err(Error::ControlServiceConnectFail);
+    }
+    Ok(addrs)
+}
+
+/// Parses an address of the form `<host>:<port>`, where the host is an IPv4 address or an IPv6 address in brackets,
+/// and the port has 1 to 5 digits, from 1 to 65535. If names are allowed, the host may also be a name, and the port
+/// may be left out to use a default port. Returns [`Error::AddrInvalid`] if the address is invalid, and
+/// [`Error::ControlServiceConnectFail`] if the name has no address or cannot be looked up.
+pub fn parse_address(s: &[u8], allow_names: bool, default_port: u16) -> Result<SocketAddr> {
+    Ok(lookup(s, allow_names, default_port)?[0])
 }
 
 /// Whether a byte string starts with a prefix.
@@ -466,6 +479,38 @@ mod tests {
 
         assert_eq!(parse_address(b"router:30042", false, 0).unwrap_err(), Error::AddrInvalid);
         assert_eq!(parse_address(b"192.0.2.1", false, 0).unwrap_err(), Error::AddrInvalid);
+    }
+
+    // A port has 1 to 5 digits, and an IPv6 address is in brackets, an IPv4 address not
+    #[test]
+    fn parse_invalid_router_addresses() {
+        let invalid = [
+            "192.0.2.1:0",
+            "192.0.2.1:-0",
+            "192.0.2.1:+80",
+            "192.0.2.1: 80",
+            "192.0.2.1:80 ",
+            "192.0.2.1:65536",
+            "192.0.2.1:000080",
+            "192.0.2.1:",
+            "[192.0.2.1]:80",
+            "::1:80",
+            "2001:db8::1:30042",
+            "[2001:db8::1]",
+            "[2001:db8::1]:",
+            "[2001:db8::1]x80",
+            "[2001:db8::1]:0",
+        ];
+        for addr in invalid {
+            assert_eq!(parse_address(addr.as_bytes(), false, 0).unwrap_err(), Error::AddrInvalid, "{addr}");
+        }
+
+        assert_eq!(parse_address(b"192.0.2.1:65535", false, 0).unwrap().port(), 65535);
+        assert_eq!(parse_address(b"192.0.2.1:0080", false, 0).unwrap().port(), 80);
+
+        for url in ["http://10.0.0.1:0", "http://::1", "http://[10.0.0.1]:80"] {
+            assert_eq!(server(url).unwrap_err(), Error::AddrInvalid, "{url}");
+        }
     }
 
     // Calls the procedure on a mock server that answers with a response, and checks the result

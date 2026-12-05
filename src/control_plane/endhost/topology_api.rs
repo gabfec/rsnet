@@ -79,7 +79,7 @@ pub(crate) fn from_endhost_api(url: &[u8], ia: Ia) -> Result<Topology> {
     // A Unix socket is neither IPv4 nor IPv6, its topology is IPv4 like csnet's
     let server_family = match &server.addr {
         Address::Tcp(addr) => AddrFamily::of(&addr.ip()),
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "espidf")))]
         Address::Unix(_) => AddrFamily::Inet,
     };
     topology_from_underlays(&response, ia, server_family, server)

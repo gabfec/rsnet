@@ -19,9 +19,9 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "espidf")))]
 use std::os::unix::net::UnixStream;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "espidf")))]
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -39,8 +39,9 @@ const MAX_RESPONSE_SIZE: usize = 16 * 1024 * 1024;
 pub enum Address {
     /// A TCP address.
     Tcp(SocketAddr),
-    /// The path of a Unix socket.
-    #[cfg(unix)]
+    /// The path of a Unix socket. lwIP, the TCP/IP stack of ESP-IDF, has no Unix sockets, so a `unix:` URL is not
+    /// supported on the ESP32.
+    #[cfg(all(unix, not(target_os = "espidf")))]
     Unix(PathBuf),
 }
 
@@ -199,7 +200,7 @@ impl Server {
         }
 
         if let Some(path) = url.strip_prefix(b"unix:") {
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "espidf")))]
             {
                 use std::os::unix::ffi::OsStrExt;
                 let path = std::path::Path::new(std::ffi::OsStr::from_bytes(path));
@@ -213,7 +214,7 @@ impl Server {
                     path_prefix: Vec::new(),
                 });
             }
-            #[cfg(not(unix))]
+            #[cfg(not(all(unix, not(target_os = "espidf"))))]
             {
                 let _ = path;
                 return Err(Error::NotSupported);
@@ -242,7 +243,7 @@ impl Server {
 /// A connection to a server.
 enum Stream {
     Tcp(TcpStream),
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "espidf")))]
     Unix(UnixStream),
 }
 
@@ -250,7 +251,7 @@ impl Stream {
     fn connect(addr: &Address) -> std::io::Result<Stream> {
         let stream = match addr {
             Address::Tcp(addr) => Stream::Tcp(TcpStream::connect_timeout(addr, TIMEOUT)?),
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "espidf")))]
             Address::Unix(path) => Stream::Unix(UnixStream::connect(path)?),
         };
         match &stream {
@@ -258,7 +259,7 @@ impl Stream {
                 s.set_read_timeout(Some(TIMEOUT))?;
                 s.set_write_timeout(Some(TIMEOUT))?;
             }
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "espidf")))]
             Stream::Unix(s) => {
                 s.set_read_timeout(Some(TIMEOUT))?;
                 s.set_write_timeout(Some(TIMEOUT))?;
@@ -272,7 +273,7 @@ impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Stream::Tcp(s) => s.read(buf),
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "espidf")))]
             Stream::Unix(s) => s.read(buf),
         }
     }
@@ -282,7 +283,7 @@ impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Stream::Tcp(s) => s.write(buf),
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "espidf")))]
             Stream::Unix(s) => s.write(buf),
         }
     }

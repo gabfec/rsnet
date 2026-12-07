@@ -248,13 +248,68 @@ impl rustls::sign::Signer for EcdsaSigner {
     }
 }
 
+/// The private key of rsa_server.key, an RSA key in PKCS#8.
+#[cfg(feature = "https")]
+fn rsa_server_key() -> rsa::RsaPrivateKey {
+    use rsa::pkcs8::DecodePrivateKey;
+    use rustls::pki_types::PrivateKeyDer;
+    use rustls::pki_types::pem::PemObject;
+    let key = PrivateKeyDer::from_pem_file(tls_file("rsa_server.key")).unwrap();
+    rsa::RsaPrivateKey::from_pkcs8_der(key.secret_der()).unwrap()
+}
+
+/// The RSA signing key of the mock server: PSS with SHA-256, which TLS 1.3 requires, or else PKCS #1 v1.5 with
+/// SHA-256 for TLS 1.2.
+#[cfg(feature = "https")]
+#[derive(Debug)]
+struct RsaKey(rsa::RsaPrivateKey);
+
+#[cfg(feature = "https")]
+impl rustls::sign::SigningKey for RsaKey {
+    fn choose_scheme(&self, offered: &[rustls::SignatureScheme]) -> Option<Box<dyn rustls::sign::Signer>> {
+        [rustls::SignatureScheme::RSA_PSS_SHA256, rustls::SignatureScheme::RSA_PKCS1_SHA256]
+            .into_iter()
+            .find(|scheme| offered.contains(scheme))
+            .map(|scheme| Box::new(RsaSigner(self.0.clone(), scheme)) as Box<dyn rustls::sign::Signer>)
+    }
+
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        rustls::SignatureAlgorithm::RSA
+    }
+}
+
+#[cfg(feature = "https")]
+#[derive(Debug)]
+struct RsaSigner(rsa::RsaPrivateKey, rustls::SignatureScheme);
+
+#[cfg(feature = "https")]
+impl rustls::sign::Signer for RsaSigner {
+    fn sign(&self, message: &[u8]) -> std::result::Result<Vec<u8>, rustls::Error> {
+        use sha2::Digest;
+        let hashed = sha2::Sha256::digest(message);
+        let signature = if self.1 == rustls::SignatureScheme::RSA_PSS_SHA256 {
+            self.0.sign_with_rng(&mut rand_core::OsRng, rsa::pss::Pss::new::<sha2::Sha256>(), &hashed)
+        } else {
+            self.0.sign(rsa::Pkcs1v15Sign::new::<sha2::Sha256>(), &hashed)
+        };
+        signature.map_err(|e| rustls::Error::General(e.to_string()))
+    }
+
+    fn scheme(&self) -> rustls::SignatureScheme {
+        self.1
+    }
+}
+
 /// The TLS configuration of the mock server, with a certificate of the test data and cipher suites.
 #[cfg(feature = "https")]
 fn server_config(cert_name: &str, suites: &[rustls::SupportedCipherSuite]) -> Arc<rustls::ServerConfig> {
     use rustls::pki_types::CertificateDer;
     use rustls::pki_types::pem::PemObject;
     let chain = vec![CertificateDer::from_pem_file(tls_file(cert_name)).unwrap()];
-    let key = Arc::new(rustls::sign::CertifiedKey::new(chain, Arc::new(EcdsaKey(server_key()))));
+    // The certificates of RSA have the key rsa_server.key, the others server.key
+    let signing_key: Arc<dyn rustls::sign::SigningKey> =
+        if cert_name.starts_with("rsa_") { Arc::new(RsaKey(rsa_server_key())) } else { Arc::new(EcdsaKey(server_key())) };
+    let key = Arc::new(rustls::sign::CertifiedKey::new(chain, signing_key));
     let provider = rustls::crypto::CryptoProvider { cipher_suites: suites.to_vec(), ..crate::crypto::provider() };
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])

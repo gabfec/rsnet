@@ -339,6 +339,32 @@ pub(crate) mod tests {
         }
     }
 
+    // A server with an RSA certificate, signed by an RSA CA, over TLS 1.3 (PSS) and TLS 1.2 (ECDHE_RSA with PSS or
+    // PKCS #1 v1.5), and a server with an ECDSA certificate signed by an RSA CA (an rsnet test of RSA)
+    #[test]
+    fn call_https_rsa() {
+        let response = reply("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        for suite in [
+            crypto::TLS13_AES_128_GCM_SHA256,
+            crypto::TLS13_CHACHA20_POLY1305_SHA256,
+            crypto::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            crypto::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        ] {
+            let mock = MockServer::start_tls_with(vec![response.clone()], "rsa_server.pem", &[suite]);
+            assert_eq!(call_tls_with(mock, "localhost", Some("rsa_ca.pem")).unwrap(), b"hello", "{suite:?}");
+        }
+
+        let mock = MockServer::start_tls(vec![response.clone()], "ecdsa_rsa_ca.pem");
+        assert_eq!(call_tls_with(mock, "127.0.0.1", Some("rsa_ca.pem")).unwrap(), b"hello");
+
+        // The RSA CA does not sign the certificates of the ECDSA CA, nor the other way round
+        let rejected = MockReply { rejected: true, ..response };
+        let mock = MockServer::start_tls(vec![rejected.clone()], "rsa_server.pem");
+        assert_eq!(call_tls_with(mock, "localhost", Some("ca.pem")), Err(Error::ControlServiceConnectFail));
+        let mock = MockServer::start_tls(vec![rejected], "server.pem");
+        assert_eq!(call_tls_with(mock, "localhost", Some("rsa_ca.pem")), Err(Error::ControlServiceConnectFail));
+    }
+
     // A server whose certificate a CA of the client did not sign, or is for another name or IP address, is rejected
     #[test]
     fn call_https_rejects_server() {

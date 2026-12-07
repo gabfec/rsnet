@@ -13,10 +13,18 @@
 #                   the key of server.pem; a client of localhost or 127.0.0.1 rejects its name
 #   server.key      private key of server.pem and wrong_name.pem
 #
+# rsnet adds the files of RSA (keys RSA 2048, signatures RSA PKCS #1 v1.5 with SHA-256, valid for 100 years), which
+# "./generate.sh [output directory] rsa" generates alone, with the server.key of the directory:
+#   rsa_ca.pem          self-signed test CA "rsnet test RSA CA"
+#   rsa_server.pem      server certificate CN=localhost, SAN DNS:localhost and IP:127.0.0.1, signed by rsa_ca.pem
+#   rsa_server.key      private key of rsa_server.pem
+#   ecdsa_rsa_ca.pem    server certificate CN=localhost, SAN DNS:localhost and IP:127.0.0.1, with the EC key of
+#                       server.key, signed by rsa_ca.pem
+#
 # The QUIC tests compare against the name in QUIC_TEST_SERVER_NAME (quic/quic_test_server.h), so keep quic.test in
 # sync. The private keys of the CAs are not needed by the tests and are discarded. The certificates are test data only.
 #
-# Usage: ./generate.sh [output directory]   (default: the directory of this script)
+# Usage: ./generate.sh [output directory] [rsa]   (default: the directory of this script)
 # Requires OpenSSL >= 1.1.1. Run the unit tests afterwards (cargo test, and ctest -L unit in a build with
 # -DBUILD_QUIC=ON for the QUIC tests).
 
@@ -30,18 +38,21 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 mkdir -p "$OUT_DIR"
 
-# Self-signed CA certificate: generate_ca <common name> <certificate file> <key file>
+# Self-signed CA certificate: generate_ca <common name> <certificate file> <key file> [key algorithm options]
 generate_ca() {
-	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -sha256 -days "$DAYS" \
+	local key_opts=("${@:4}")
+	[ ${#key_opts[@]} -eq 0 ] && key_opts=(-newkey ec -pkeyopt ec_paramgen_curve:prime256v1)
+	openssl req -x509 "${key_opts[@]}" -nodes -sha256 -days "$DAYS" \
 		-subj "/CN=$1" \
 		-addext "basicConstraints=critical,CA:TRUE" \
 		-addext "keyUsage=critical,keyCertSign" \
 		-keyout "$3" -out "$2" 2>/dev/null
 }
 
-# Server certificate of server.key signed by the test CA: generate_server <common name> <SAN> <certificate file>
+# Server certificate signed by a test CA: generate_server <common name> <SAN> <certificate file> [key] [CA name]
 generate_server() {
-	openssl req -new -key "$OUT_DIR/server.key" -subj "/CN=$1" -out "$TMP_DIR/server.csr"
+	local key="${4:-$OUT_DIR/server.key}" ca="${5:-ca}"
+	openssl req -new -key "$key" -subj "/CN=$1" -out "$TMP_DIR/server.csr"
 	cat > "$TMP_DIR/server.ext" <<EXT
 basicConstraints=CA:FALSE
 keyUsage=critical,digitalSignature
@@ -50,11 +61,12 @@ subjectAltName=$2
 subjectKeyIdentifier=hash
 authorityKeyIdentifier=keyid
 EXT
-	openssl x509 -req -in "$TMP_DIR/server.csr" -CA "$OUT_DIR/ca.pem" -CAkey "$TMP_DIR/ca.key" \
+	openssl x509 -req -in "$TMP_DIR/server.csr" -CA "$OUT_DIR/$ca.pem" -CAkey "$TMP_DIR/$ca.key" \
 		-set_serial "0x$(openssl rand -hex 16)" -sha256 -days "$DAYS" -extfile "$TMP_DIR/server.ext" \
 		-out "$3" 2>/dev/null
 }
 
+if [ "${2:-}" != rsa ]; then
 generate_ca "csnet test CA" "$OUT_DIR/ca.pem" "$TMP_DIR/ca.key"
 generate_ca "other test CA" "$OUT_DIR/other_ca.pem" "$TMP_DIR/other_ca.key"
 
@@ -64,3 +76,11 @@ generate_server localhost "DNS:quic.test,DNS:localhost,IP:127.0.0.1" "$OUT_DIR/s
 generate_server endhost.test "DNS:endhost.test,IP:192.0.2.1" "$OUT_DIR/wrong_name.pem"
 
 echo "Generated ca.pem, other_ca.pem, server.pem, wrong_name.pem and server.key in $OUT_DIR"
+fi
+
+# The files of RSA
+generate_ca "rsnet test RSA CA" "$OUT_DIR/rsa_ca.pem" "$TMP_DIR/rsa_ca.key" -newkey rsa:2048
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$OUT_DIR/rsa_server.key" 2>/dev/null
+generate_server localhost "DNS:localhost,IP:127.0.0.1" "$OUT_DIR/rsa_server.pem" "$OUT_DIR/rsa_server.key" rsa_ca
+generate_server localhost "DNS:localhost,IP:127.0.0.1" "$OUT_DIR/ecdsa_rsa_ca.pem" "$OUT_DIR/server.key" rsa_ca
+echo "Generated rsa_ca.pem, rsa_server.pem, rsa_server.key and ecdsa_rsa_ca.pem in $OUT_DIR"

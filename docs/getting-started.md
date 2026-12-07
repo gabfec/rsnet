@@ -51,9 +51,8 @@ int ret = scion_topology_from_endhost_api(&topology, "https://endhost.example.or
 
 The last argument is the local AS, or 0 if the endhost API serves only one AS. Over https, the library verifies the
 certificate of the endhost API with the CA certificates of the system: the PEM file of `SSL_CERT_FILE`, or else the CA
-bundle of the system, such as `/etc/ssl/certs/ca-certificates.crt`. The certificate has to be an ECDSA certificate
-(P-256 or P-384). For a private CA, or on the ESP32, which has no CA certificates for the library, pass its PEM file
-instead:
+bundle of the system, such as `/etc/ssl/certs/ca-certificates.crt`. For a private CA, or on the ESP32, which has no CA
+certificates for the library, pass its PEM file instead:
 
 ```C
 int ret = scion_topology_from_endhost_api_with_ca(&topology, "https://192.0.2.1:8443", 0, "endhost-ca.pem");

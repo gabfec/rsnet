@@ -137,6 +137,6 @@ src/control_plane/endhost/                           the endhost API as the API 
                                                      client over HTTP/1.1 (connectrpc.rs, std sockets), its requests
                                                      (mod.rs) and Topology::from_endhost_api (topology_api.rs)
 src/crypto.rs, control_plane/endhost/tls.rs          https URLs of the endhost API (feature `https`, default): TLS 1.2
-                                                     and 1.3 with rustls and the RustCrypto provider (ECDSA only),
+                                                     and 1.3 with rustls and the RustCrypto provider (ECDSA, RSA),
                                                      trusting a CA file, SSL_CERT_FILE or the system bundle
 ```

@@ -16,8 +16,8 @@
 //! [`crate::crypto`], which verifies the certificate of the server for the host of the URL with the CA certificates of
 //! a file or of the system, like csnet does with mbedTLS.
 //!
-//! The provider verifies ECDSA signatures (P-256 and P-384) only, so the certificates of the server and of its chain
-//! up to the trust anchor have to be ECDSA certificates.
+//! The provider verifies the ECDSA (P-256 and P-384) and RSA (2048 to 8192 bits) signatures of the certificates of the
+//! server and of its chain, and of the handshake.
 
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;

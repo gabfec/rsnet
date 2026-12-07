@@ -104,8 +104,8 @@ impl Topology {
     /// the environment variable `SSL_CERT_FILE` if it is set, or else the first bundle of the system that exists, such
     /// as `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt` or `/etc/ssl/cert.pem`. On the
     /// ESP32, which has no CA certificates for rustls, it returns [`Error::NotSupported`]: use
-    /// [`Topology::from_endhost_api_with_ca`]. The certificates have to be ECDSA certificates (P-256 or P-384), as the
-    /// library does not verify RSA signatures.
+    /// [`Topology::from_endhost_api_with_ca`]. The certificates may be ECDSA (P-256 or P-384) or RSA (2048 to 8192
+    /// bits) certificates.
     ///
     /// An http URL does not authenticate the endhost API, which must then be reached over a trusted network, such as
     /// the loopback interface of the host.

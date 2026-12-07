@@ -35,12 +35,14 @@ aes = { version = "0.8", optional = true }
 chacha20 = { version = "0.9", optional = true }
 hmac = { version = "0.12", optional = true }
 rand_core = { version = "0.6", features = ["getrandom"], optional = true }
+# RSA signatures of server certificates and of TLS handshakes (feature `https`)
+rsa = { version = "0.9", default-features = false, features = ["std", "sha2"], optional = true }
 
 [features]
 # https URLs of the endhost API, as csnet supports them
 default = ["https"]
 # The TLS client of https URLs of the endhost API (TLS 1.2 and 1.3)
-https = ["dep:rustls", "dep:aes-gcm", "dep:chacha20poly1305", "dep:hmac", "dep:rand_core", "p256/ecdh"]
+https = ["dep:rustls", "dep:aes-gcm", "dep:chacha20poly1305", "dep:hmac", "dep:rand_core", "dep:rsa", "p256/ecdh"]
 # The QUIC client of scion/scion_quic.h (BUILD_QUIC in CMake)
 quic = ["https", "dep:quinn-proto", "dep:aes", "dep:chacha20"]
 

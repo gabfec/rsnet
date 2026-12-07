@@ -16,8 +16,9 @@
 //! ESP32 (ring and aws-lc-rs do not). It has what the clients of the library need: the TLS 1.3 cipher suites
 //! AES-128-GCM-SHA256 and ChaCha20-Poly1305-SHA256, with their QUIC packet and header protection for the QUIC client
 //! (feature `quic`), the TLS 1.2 cipher suites ECDHE-ECDSA with AES-128-GCM and ChaCha20-Poly1305 for the https
-//! client of the endhost API, the key exchange secp256r1, and the ECDSA signatures of server certificates (P-256 and
-//! P-384). RSA is not supported, as no RSA crate is available to the library.
+//! client of the endhost API, the key exchange secp256r1, and the signatures of server certificates and handshakes:
+//! ECDSA (P-256 and P-384), and RSA (PKCS #1 v1.5 and PSS, with SHA-256, SHA-384 or SHA-512, keys of 2048 to 8192
+//! bits).
 
 use std::sync::Arc;
 
@@ -49,6 +50,8 @@ pub fn provider() -> CryptoProvider {
             TLS13_CHACHA20_POLY1305_SHA256,
             TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
             TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
         ],
         kx_groups: vec![&Secp256r1],
         signature_verification_algorithms: SIGNATURE_ALGORITHMS,
@@ -203,6 +206,43 @@ pub static TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: SupportedCipherSuite =
         },
         kx: KeyExchangeAlgorithm::ECDHE,
         sign: TLS12_ECDSA_SCHEMES,
+        aead_alg: &AeadAlgorithm::ChaCha20Poly1305,
+        prf_provider: &PrfUsingHmac(&HmacSha256),
+    });
+
+static TLS12_RSA_SCHEMES: &[SignatureScheme] = &[
+    SignatureScheme::RSA_PSS_SHA512,
+    SignatureScheme::RSA_PSS_SHA384,
+    SignatureScheme::RSA_PSS_SHA256,
+    SignatureScheme::RSA_PKCS1_SHA512,
+    SignatureScheme::RSA_PKCS1_SHA384,
+    SignatureScheme::RSA_PKCS1_SHA256,
+];
+
+/// TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 of TLS 1.2.
+pub static TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256: SupportedCipherSuite =
+    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
+        common: CipherSuiteCommon {
+            suite: CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            hash_provider: &Sha256Hash,
+            confidentiality_limit: 1 << 24,
+        },
+        kx: KeyExchangeAlgorithm::ECDHE,
+        sign: TLS12_RSA_SCHEMES,
+        aead_alg: &AeadAlgorithm::Aes128Gcm,
+        prf_provider: &PrfUsingHmac(&HmacSha256),
+    });
+
+/// TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 of TLS 1.2.
+pub static TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256: SupportedCipherSuite =
+    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
+        common: CipherSuiteCommon {
+            suite: CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            hash_provider: &Sha256Hash,
+            confidentiality_limit: u64::MAX,
+        },
+        kx: KeyExchangeAlgorithm::ECDHE,
+        sign: TLS12_RSA_SCHEMES,
         aead_alg: &AeadAlgorithm::ChaCha20Poly1305,
         prf_provider: &PrfUsingHmac(&HmacSha256),
     });
@@ -659,12 +699,110 @@ impl SignatureVerificationAlgorithm for EcdsaVerify {
     }
 }
 
+/// The hash of an RSA signature.
+#[derive(Debug, Clone, Copy)]
+enum RsaHash {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+/// An RSA signature, PKCS #1 v1.5 (TLS 1.2 handshakes and certificates) or PSS with the RSA encryption key of a
+/// certificate (rsaEncryption, TLS 1.3 handshakes), see RFC 8446, section 4.2.3.
+#[derive(Debug)]
+struct RsaVerify {
+    pss: bool,
+    hash: RsaHash,
+}
+
+/// The smallest and the largest RSA keys, those that webpki accepts with ring.
+const RSA_MIN_BITS: usize = 2048;
+const RSA_MAX_BITS: usize = 8192;
+
+/// Parses the RSAPublicKey of a SubjectPublicKeyInfo of RSA, with a key of 2048 to 8192 bits.
+fn rsa_public_key(public_key: &[u8]) -> Result<rsa::RsaPublicKey, InvalidSignature> {
+    use rsa::pkcs1::der::Decode;
+    use rsa::traits::PublicKeyParts;
+    let key = rsa::pkcs1::RsaPublicKey::from_der(public_key).map_err(|_| InvalidSignature)?;
+    let n = rsa::BigUint::from_bytes_be(key.modulus.as_bytes());
+    let e = rsa::BigUint::from_bytes_be(key.public_exponent.as_bytes());
+    let key = rsa::RsaPublicKey::new_with_max_size(n, e, RSA_MAX_BITS).map_err(|_| InvalidSignature)?;
+    if key.n().bits() < RSA_MIN_BITS {
+        return Err(InvalidSignature);
+    }
+    Ok(key)
+}
+
+/// Verifies an RSA signature of a message with a hash.
+fn verify_rsa<D>(key: &rsa::RsaPublicKey, pss: bool, message: &[u8], signature: &[u8]) -> rsa::Result<()>
+where
+    D: Digest + sha2::digest::DynDigest + sha2::digest::const_oid::AssociatedOid + Send + Sync + 'static,
+{
+    let hashed = D::digest(message);
+    if pss {
+        key.verify(rsa::pss::Pss::new::<D>(), &hashed, signature)
+    } else {
+        key.verify(rsa::Pkcs1v15Sign::new::<D>(), &hashed, signature)
+    }
+}
+
+impl SignatureVerificationAlgorithm for RsaVerify {
+    fn verify_signature(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), InvalidSignature> {
+        let key = rsa_public_key(public_key)?;
+        let result = match self.hash {
+            RsaHash::Sha256 => verify_rsa::<sha2::Sha256>(&key, self.pss, message, signature),
+            RsaHash::Sha384 => verify_rsa::<sha2::Sha384>(&key, self.pss, message, signature),
+            RsaHash::Sha512 => verify_rsa::<sha2::Sha512>(&key, self.pss, message, signature),
+        };
+        result.map_err(|_| InvalidSignature)
+    }
+
+    fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+        alg_id::RSA_ENCRYPTION
+    }
+
+    fn signature_alg_id(&self) -> AlgorithmIdentifier {
+        match (self.hash, self.pss) {
+            (RsaHash::Sha256, false) => alg_id::RSA_PKCS1_SHA256,
+            (RsaHash::Sha384, false) => alg_id::RSA_PKCS1_SHA384,
+            (RsaHash::Sha512, false) => alg_id::RSA_PKCS1_SHA512,
+            (RsaHash::Sha256, true) => alg_id::RSA_PSS_SHA256,
+            (RsaHash::Sha384, true) => alg_id::RSA_PSS_SHA384,
+            (RsaHash::Sha512, true) => alg_id::RSA_PSS_SHA512,
+        }
+    }
+}
+
+static RSA_PKCS1_SHA256: RsaVerify = RsaVerify { pss: false, hash: RsaHash::Sha256 };
+static RSA_PKCS1_SHA384: RsaVerify = RsaVerify { pss: false, hash: RsaHash::Sha384 };
+static RSA_PKCS1_SHA512: RsaVerify = RsaVerify { pss: false, hash: RsaHash::Sha512 };
+static RSA_PSS_SHA256: RsaVerify = RsaVerify { pss: true, hash: RsaHash::Sha256 };
+static RSA_PSS_SHA384: RsaVerify = RsaVerify { pss: true, hash: RsaHash::Sha384 };
+static RSA_PSS_SHA512: RsaVerify = RsaVerify { pss: true, hash: RsaHash::Sha512 };
+
 static SIGNATURE_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
-    all: &[&ECDSA_P256_SHA256, &ECDSA_P256_SHA384, &ECDSA_P384_SHA256, &ECDSA_P384_SHA384],
+    all: &[
+        &ECDSA_P256_SHA256,
+        &ECDSA_P256_SHA384,
+        &ECDSA_P384_SHA256,
+        &ECDSA_P384_SHA384,
+        &RSA_PKCS1_SHA256,
+        &RSA_PKCS1_SHA384,
+        &RSA_PKCS1_SHA512,
+        &RSA_PSS_SHA256,
+        &RSA_PSS_SHA384,
+        &RSA_PSS_SHA512,
+    ],
     mapping: &[
         // TLS 1.2 does not tie the curve to the scheme
-        (SignatureScheme::ECDSA_NISTP256_SHA256, &[&ECDSA_P256_SHA256, &ECDSA_P384_SHA256]),
         (SignatureScheme::ECDSA_NISTP384_SHA384, &[&ECDSA_P384_SHA384, &ECDSA_P256_SHA384]),
+        (SignatureScheme::ECDSA_NISTP256_SHA256, &[&ECDSA_P256_SHA256, &ECDSA_P384_SHA256]),
+        (SignatureScheme::RSA_PSS_SHA512, &[&RSA_PSS_SHA512]),
+        (SignatureScheme::RSA_PSS_SHA384, &[&RSA_PSS_SHA384]),
+        (SignatureScheme::RSA_PSS_SHA256, &[&RSA_PSS_SHA256]),
+        (SignatureScheme::RSA_PKCS1_SHA512, &[&RSA_PKCS1_SHA512]),
+        (SignatureScheme::RSA_PKCS1_SHA384, &[&RSA_PKCS1_SHA384]),
+        (SignatureScheme::RSA_PKCS1_SHA256, &[&RSA_PKCS1_SHA256]),
     ],
 };
 
@@ -748,6 +886,23 @@ mod tests {
         pseudo.extend_from_slice(&hex("8394c8f03e515708"));
         pseudo.extend_from_slice(&hex("ff000000010008f067a5502a4262b5746f6b656e"));
         assert_eq!(aes128gcm_tag(&key, &nonce, &pseudo).unwrap().to_vec(), hex("04a265ba2eff4d829058fb3f0f2496ba"));
+    }
+
+    // RSA keys have 2048 to 8192 bits
+    #[test]
+    fn rsa_key_sizes() {
+        use rsa::pkcs1::EncodeRsaPublicKey;
+        let der = |bits: usize| {
+            // An odd modulus of the size, which does not have to be a product of primes to be parsed
+            let n = (rsa::BigUint::from(1u8) << (bits - 1)) + rsa::BigUint::from(1u8);
+            let key = rsa::RsaPublicKey::new_with_max_size(n, rsa::BigUint::from(65537u32), 16384).unwrap();
+            key.to_pkcs1_der().unwrap().as_bytes().to_vec()
+        };
+        assert!(rsa_public_key(&der(1024)).is_err());
+        assert!(rsa_public_key(&der(2047)).is_err());
+        assert!(rsa_public_key(&der(2048)).is_ok());
+        assert!(rsa_public_key(&der(8192)).is_ok());
+        assert!(rsa_public_key(&der(8193)).is_err());
     }
 
     #[test]

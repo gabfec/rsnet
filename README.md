@@ -92,8 +92,10 @@ uses: an application with only the endhost API does not contain the HTTP/2 clien
 only the topology file does not contain the endhost API and its TLS.
 
 TLS is rustls with a crypto provider of RustCrypto crates (the cargo feature `https`, on by default), see
-`src/crypto.rs`. Unlike csnet with mbedTLS, it verifies only ECDSA certificates (P-256 and P-384): the certificate of
-an https endhost API and the CAs of its chain have to be ECDSA, as no RSA crate is available to the library.
+`src/crypto.rs`. It verifies ECDSA (P-256 and P-384) and RSA (PKCS #1 v1.5 and PSS, keys of 2048 to 8192 bits)
+certificates and handshake signatures. Its cipher suites are AES-128-GCM and ChaCha20-Poly1305 of TLS 1.3, and those
+of ECDHE-ECDSA and ECDHE-RSA of TLS 1.2, with the key exchange secp256r1 (no AES-256 or X25519, unlike csnet with
+mbedTLS).
 
 ## Local SCION Network Setup
 

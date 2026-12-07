@@ -46,11 +46,21 @@ the topology with its URL instead, which tells the library the routers of the AS
 
 ```C
 struct scion_topology *topology;
-int ret = scion_topology_from_endhost_api(&topology, "http://192.0.2.1:8080", 0);
+int ret = scion_topology_from_endhost_api(&topology, "https://endhost.example.org", 0);
 ```
 
-The last argument is the local AS, or 0 if the endhost API serves only one AS. The URL can also be `unix:<path>` for a
-Unix socket, see `examples/endhost_api.rs` for the same with the Rust API.
+The last argument is the local AS, or 0 if the endhost API serves only one AS. Over https, the library verifies the
+certificate of the endhost API with the CA certificates of the system: the PEM file of `SSL_CERT_FILE`, or else the CA
+bundle of the system, such as `/etc/ssl/certs/ca-certificates.crt`. The certificate has to be an ECDSA certificate
+(P-256 or P-384). For a private CA, or on the ESP32, which has no CA certificates for the library, pass its PEM file
+instead:
+
+```C
+int ret = scion_topology_from_endhost_api_with_ca(&topology, "https://192.0.2.1:8443", 0, "endhost-ca.pem");
+```
+
+The URL can also be `http://<host>[:<port>]`, which does not authenticate the endhost API and needs a trusted
+network, such as the loopback interface of the host, see `examples/endhost_api.rs` for the same with the Rust API.
 
 Check the return code (`ret`) to ensure the topology was created successfully. A non-zero value indicates an error —
 refer to the API documentation for error code explanations.

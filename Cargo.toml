@@ -25,10 +25,10 @@ p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 p521 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 
-# The QUIC library (feature `quic`): quinn-proto for QUIC, rustls for TLS 1.3, with a crypto provider of RustCrypto
-# crates (ring and aws-lc-rs do not build for the ESP32)
+# TLS (features `https` and `quic`): rustls, with a crypto provider of RustCrypto crates (ring and aws-lc-rs do not
+# build for the ESP32). The QUIC library (feature `quic`) also uses quinn-proto.
 quinn-proto = { version = "0.11", default-features = false, optional = true }
-rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes"], optional = true }
 chacha20poly1305 = { version = "0.10", default-features = false, optional = true }
 aes = { version = "0.8", optional = true }
@@ -37,9 +37,12 @@ hmac = { version = "0.12", optional = true }
 rand_core = { version = "0.6", features = ["getrandom"], optional = true }
 
 [features]
+# https URLs of the endhost API, as csnet supports them
+default = ["https"]
+# The TLS client of https URLs of the endhost API (TLS 1.2 and 1.3)
+https = ["dep:rustls", "dep:aes-gcm", "dep:chacha20poly1305", "dep:hmac", "dep:rand_core", "p256/ecdh"]
 # The QUIC client of scion/scion_quic.h (BUILD_QUIC in CMake)
-quic = ["dep:quinn-proto", "dep:rustls", "dep:aes-gcm", "dep:chacha20poly1305", "dep:aes", "dep:chacha20", "dep:hmac",
-    "dep:rand_core", "p256/ecdh"]
+quic = ["https", "dep:quinn-proto", "dep:aes", "dep:chacha20"]
 
 [dev-dependencies]
 # The benchmarks (benches/), run with `cargo bench`

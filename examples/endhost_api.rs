@@ -14,19 +14,22 @@
 
 //! Fetches and prints the paths to a destination AS with the endhost API of the local AS instead of a topology file.
 //!
-//! Run with `cargo run --example endhost_api -- <URL of the endhost API> <destination ISD-AS> [<TRC directory>]`, for
-//! example `cargo run --example endhost_api -- http://192.0.2.1:8080 2-ff00:0:222`. Requires an AS that offers the
-//! endhost API.
+//! Run with
+//! `cargo run --example endhost_api -- [--ca <CA file>] <URL of the endhost API> <destination ISD-AS> [<TRC directory>]`,
+//! for example `cargo run --example endhost_api -- https://endhost.example.org 2-ff00:0:222`, or with the CA of a
+//! private PKI `cargo run --example endhost_api -- --ca ca.pem https://192.0.2.1:8443 2-ff00:0:222`. Requires an AS
+//! that offers the endhost API.
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use scion::api::{FETCH_OPT_DEBUG, Ia, Network, Topology, fetch_paths_with_options};
 
-fn run(args: &[String]) -> Result<(), String> {
+fn run(args: &[String], ca_file: Option<&Path>) -> Result<(), String> {
     let dst_ia = Ia::parse(&args[2]).map_err(|_| format!("Invalid destination ISD-AS: {}", args[2]))?;
 
     // The endhost API tells the topology the routers of the local AS, and the network fetches the paths from it
-    let topology = Topology::from_endhost_api(&args[1], None)
+    let topology = Topology::from_endhost_api_with_ca(&args[1], None, ca_file)
         .map_err(|e| format!("Topology init failed with error code: {}", e.code()))?;
     let network = Network::from(topology);
 
@@ -44,12 +47,23 @@ fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    // An https endhost API is verified with the CA certificates of the system, or of the PEM file of --ca
+    let mut ca_file = None;
+    if args.len() > 2 && args[1] == "--ca" {
+        ca_file = Some(args.remove(2));
+        args.remove(1);
+    }
+
     if args.len() < 3 {
-        println!("Usage: {} <URL of the endhost API> <destination ISD-AS> [<TRC directory>]", args[0]);
+        println!(
+            "Usage: {} [--ca <CA file>] <URL of the endhost API> <destination ISD-AS> [<TRC directory>]",
+            args[0]
+        );
+        println!("The URL is https://<host>[:<port>] or http://<host>[:<port>].");
         return ExitCode::FAILURE;
     }
-    match run(&args) {
+    match run(&args, ca_file.as_deref().map(Path::new)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             println!("ERROR: {message}");

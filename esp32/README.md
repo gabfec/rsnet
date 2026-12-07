@@ -39,9 +39,12 @@ topology, the firewall and the Wi-Fi is the one of the
 ## The API of the Control Plane
 
 The example uses the control service with the topology file of the SPIFFS partition. To use the endhost API instead,
-enable it in `idf.py menuconfig` under csnet example and set its URL (`CONFIG_CSNET_ENDHOST_API`, which builds the
-crate with its feature `endhost-api`). The firmware then contains only the endhost API. The QUIC example reads the
-topology file. The ESP32 has no Unix sockets, so the URL is an http URL.
+enable it in `idf.py menuconfig` under csnet example and set its URL (`CONFIG_CSNET_ENDHOST_API`, which builds the crate
+with its feature `endhost-api`). The firmware then contains only the endhost API. The QUIC example reads the topology
+file. An https URL verifies the endhost API with the CA certificates of the PEM file `CONFIG_CSNET_ENDHOST_API_CA_FILE`
+(for example on the SPIFFS partition): unlike csnet, which uses the certificate bundle of ESP-IDF with mbedTLS, rsnet
+uses rustls, which cannot read that bundle, so the CA certificates of the system are not supported on the ESP32
+(`NOT_SUPPORTED`). The example synchronizes the time with SNTP first, as rustls checks the validity of the certificates.
 
 ## Building
 

@@ -14,12 +14,14 @@
 
 //! The [SCION endhost API](https://docs.scion.org/en/latest/dev/design/endhost-api.html) as the API of the control
 //! plane: a network fetches the segments, the certificate chains and the TRCs with unary ConnectRPC calls over
-//! HTTP/1.1, without TLS, and the topology of the endhost API ([`Topology::from_endhost_api`]) has the routers of the
-//! local AS.
+//! HTTP/1.1, over TLS for an https URL, and the topology of the endhost API ([`Topology::from_endhost_api`]) has the
+//! routers of the local AS.
 //!
 //! [`Topology::from_endhost_api`]: crate::control_plane::topology::Topology::from_endhost_api
 
 pub mod connectrpc;
+#[cfg(feature = "https")]
+pub mod tls;
 mod topology_api;
 
 pub(crate) use topology_api::from_endhost_api;
@@ -131,18 +133,29 @@ mod tests {
     }
 
     // Creates a topology and its network from a mock server that answers with the underlays and then with the other
-    // responses
-    fn create_network(replies: Vec<MockReply>) -> (MockServer, Network) {
+    // responses, over TLS with the test CA if it should
+    fn create_network_tls(replies: Vec<MockReply>, tls: bool) -> (MockServer, Network) {
         // The topology asks for the underlays of all the local ASes
         let request = proto::ListUnderlaysRequest::default().encode_to_vec();
         let underlays =
             MockReply { request: Some(request), ..MockReply::new(LIST_UNDERLAYS_PATH, Some(underlays_response(false))) };
         let mut all_replies = vec![underlays];
         all_replies.extend(replies);
-        let mock = MockServer::start(all_replies, false);
+        #[cfg(feature = "https")]
+        let mock = if tls { MockServer::start_tls(all_replies, "server.pem") } else { MockServer::start(all_replies) };
+        #[cfg(not(feature = "https"))]
+        let mock = {
+            let _ = tls;
+            MockServer::start(all_replies)
+        };
 
-        let topology = Topology::from_endhost_api(&mock.url, None).unwrap();
+        let ca_file = super::mock_server::tls_file("ca.pem");
+        let topology = Topology::from_endhost_api_with_ca(&mock.url, None, Some(&ca_file)).unwrap();
         (mock, Network::new(Arc::new(topology)))
+    }
+
+    fn create_network(replies: Vec<MockReply>) -> (MockServer, Network) {
+        create_network_tls(replies, false)
     }
 
     // A reply that expects a request message
@@ -231,10 +244,11 @@ mod tests {
         assert_eq!(segments.segments[0].as_entries[0].local, ia);
     }
 
-    // Fetches the segments from src to dst from a mock endhost API that answers with a response
-    fn fetch_mock_segments(response: &proto::ListSegmentsResponse, src: Ia, dst: Ia) -> Segments {
+    // Fetches the segments from src to dst from a mock endhost API that answers with a response, over https if tls is
+    // set
+    fn fetch_mock_segments(response: &proto::ListSegmentsResponse, tls: bool, src: Ia, dst: Ia) -> Segments {
         let reply = expect(LIST_SEGMENTS_PATH, &segments_request(src, dst), ok_response(&response.encode_to_vec()));
-        let (mock, net) = create_network(vec![reply]);
+        let (mock, net) = create_network_tls(vec![reply], tls);
         let segments = fetch_segments(&net, src, dst);
         mock.stop();
         segments.unwrap()
@@ -243,6 +257,17 @@ mod tests {
     // The up, core and down segments of a response keep their types, see the SegmentType of seg.proto
     #[test]
     fn fetch_up_core_and_down_segments() {
+        up_core_and_down_segments(false);
+    }
+
+    // The same over https, with the CA of the certificate of the endhost API
+    #[cfg(feature = "https")]
+    #[test]
+    fn fetch_segments_over_https() {
+        up_core_and_down_segments(true);
+    }
+
+    fn up_core_and_down_segments(tls: bool) {
         // A path from src through the core ASes core_1 and core_2 to dst
         let src = ia("1-ff00:0:111");
         let core_1 = ia("1-ff00:0:110");
@@ -256,7 +281,7 @@ mod tests {
             down_segments: vec![segment(0x3333, core_2, dst)],
             next_page_token: Vec::new(),
         };
-        let segments = fetch_mock_segments(&response, src, dst);
+        let segments = fetch_mock_segments(&response, tls, src, dst);
 
         // Each list has the segment of its type
         assert_segments(&segments.ups, SegmentType::Up, 0x1111, core_1);
@@ -293,7 +318,7 @@ mod tests {
             down_segments: vec![no_hop_field],
             next_page_token: Vec::new(),
         };
-        let segments = fetch_mock_segments(&response, src, dst);
+        let segments = fetch_mock_segments(&response, false, src, dst);
 
         // Only the good segment is left
         assert_segments(&segments.ups, SegmentType::Up, 0x1111, core_1);

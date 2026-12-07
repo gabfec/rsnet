@@ -102,9 +102,9 @@ unsafe extern "C" {
     pub fn app_led_strip_new_rmt_device(
         gpio: c_int, max_leds: u32, resolution_hz: u32, strip: *mut *mut LedStrip,
     ) -> EspErr;
-    #[cfg(feature = "quic")]
+    #[cfg(any(feature = "quic", feature = "endhost-api"))]
     pub fn app_netif_sntp_init(server: *const c_char) -> EspErr;
-    #[cfg(feature = "quic")]
+    #[cfg(any(feature = "quic", feature = "endhost-api"))]
     pub safe fn app_netif_sntp_sync_wait(timeout_ms: u32) -> EspErr;
 }
 
@@ -165,6 +165,7 @@ pub fn station_ipv4() -> Ipv4Addr {
 unsafe extern "C" {
     // idf.c
     safe fn app_endhost_api_url() -> *const core::ffi::c_char;
+    safe fn app_endhost_api_ca_file() -> *const core::ffi::c_char;
 }
 
 /// The URL of the endhost API, `CONFIG_CSNET_ENDHOST_API_URL` of the csnet example menu.
@@ -172,4 +173,13 @@ unsafe extern "C" {
 pub fn endhost_api_url() -> String {
     // SAFETY: the URL is a string constant of the configuration
     unsafe { CStr::from_ptr(app_endhost_api_url()) }.to_string_lossy().into_owned()
+}
+
+/// The CA file of an https endhost API, `CONFIG_CSNET_ENDHOST_API_CA_FILE` of the csnet example menu, `None` if it is
+/// empty.
+#[cfg(feature = "endhost-api")]
+pub fn endhost_api_ca_file() -> Option<String> {
+    // SAFETY: the path is a string constant of the configuration
+    let file = unsafe { CStr::from_ptr(app_endhost_api_ca_file()) }.to_string_lossy().into_owned();
+    (!file.is_empty()).then_some(file)
 }

@@ -12,23 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A client of unary [ConnectRPC](https://connectrpc.com/docs/protocol) calls over HTTP/1.1, without TLS, like
-//! `connectrpc.c` of csnet.
+//! A client of unary [ConnectRPC](https://connectrpc.com/docs/protocol) calls over HTTP/1.1, and over TLS for an
+//! https URL (feature `https`), like `connectrpc.c` of csnet.
 //!
 //! The URLs and the responses are handled as bytes, as csnet handles them as C strings. The sockets block, and time
 //! out after 10 s, as csnet's do.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-#[cfg(all(unix, not(target_os = "espidf")))]
-use std::os::unix::net::UnixStream;
-#[cfg(all(unix, not(target_os = "espidf")))]
-use std::path::PathBuf;
+#[cfg(feature = "https")]
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
 
 const HTTP_PORT: u16 = 80;
+const HTTPS_PORT: u16 = 443;
 const MAX_HOST_LEN: usize = 255;
 /// The timeout of the connection, and of each send and receive of a call, like the SO_RCVTIMEO and SO_SNDTIMEO of
 /// csnet (TIMEOUT_SECONDS).
@@ -41,14 +40,10 @@ const MAX_RESPONSE_SIZE: usize = 16 * 1024 * 1024;
 pub enum Address {
     /// A TCP address.
     Tcp(SocketAddr),
-    /// The path of a Unix socket. lwIP, the TCP/IP stack of ESP-IDF, has no Unix sockets, so a `unix:` URL is not
-    /// supported on the ESP32.
-    #[cfg(all(unix, not(target_os = "espidf")))]
-    Unix(PathBuf),
 }
 
 /// A server of unary ConnectRPC calls over HTTP/1.1.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Server {
     /// The addresses of the host, which a call tries in order.
     pub addrs: Vec<Address>,
@@ -56,6 +51,11 @@ pub struct Server {
     pub host: Vec<u8>,
     /// The prefix of the path of each procedure, without a trailing slash.
     pub path_prefix: Vec<u8>,
+    /// The TLS configuration of an https URL, with its trust anchors, or `None`.
+    #[cfg(feature = "https")]
+    pub tls: Option<Arc<rustls::ClientConfig>>,
+    /// The name or IP address that the certificate of an https server is verified for, or `None`.
+    pub tls_name: Option<String>,
 }
 
 /// Parses a port of 1 to 5 digits, from 1 to 65535.
@@ -143,39 +143,20 @@ fn starts_with(s: &[u8], prefix: &str) -> bool {
 }
 
 impl Server {
-    /// Sets up a server from a URL of the form `http://<host>[:<port>][/<prefix>]` or `unix:<path>`. The host is an IP
-    /// address, an IPv6 address in brackets, or a name, which is looked up, and the URL has no user information, query
-    /// or fragment, and no spaces or control characters. Returns [`Error::NotSupported`] for an
-    /// https URL, [`Error::AddrInvalid`] for another invalid URL, and [`Error::ControlServiceConnectFail`] if the name
-    /// has no address or cannot be looked up.
-    pub fn new(url: &[u8]) -> Result<Server> {
-        if starts_with(url, "https://") {
-            return Err(Error::NotSupported);
-        }
+    /// Sets up a server from a URL of the form `https://<host>[:<port>][/<prefix>]` or
+    /// `http://<host>[:<port>][/<prefix>]`. The host is an IP address, an IPv6 address in brackets, or a name, which is
+    /// looked up, and the URL has no user information, query or fragment, and no spaces or control characters. The calls to an https server use TLS 1.2 or 1.3, and verify the certificate of the server for its
+    /// host with the CA certificates of a PEM file, or with those of the system if the file is `None`, see
+    /// [`super::tls::client_config`]. The file is not used for other URLs.
+    ///
+    /// Returns [`Error::AddrInvalid`] for an invalid URL, [`Error::ControlServiceConnectFail`] if the name has no
+    /// address or cannot be looked up, [`Error::FileNotFound`] if the CA certificates cannot be read,
+    /// [`Error::TlsSetupFail`] if they are invalid, and [`Error::NotSupported`] for an https URL without the feature
+    /// `https`.
+    pub fn new(url: &[u8], ca_file: Option<&std::path::Path>) -> Result<Server> {
+        let https = starts_with(url, "https://");
 
-        if let Some(path) = url.strip_prefix(b"unix:") {
-            #[cfg(all(unix, not(target_os = "espidf")))]
-            {
-                use std::os::unix::ffi::OsStrExt;
-                let path = std::path::Path::new(std::ffi::OsStr::from_bytes(path));
-                // The path has to fit the address of a Unix socket
-                if path.as_os_str().is_empty() || std::os::unix::net::SocketAddr::from_pathname(path).is_err() {
-                    return Err(Error::AddrInvalid);
-                }
-                return Ok(Server {
-                    addrs: vec![Address::Unix(path.to_path_buf())],
-                    host: b"localhost".to_vec(),
-                    path_prefix: Vec::new(),
-                });
-            }
-            #[cfg(not(all(unix, not(target_os = "espidf"))))]
-            {
-                let _ = path;
-                return Err(Error::NotSupported);
-            }
-        }
-
-        let Some(rest) = url.strip_prefix(b"http://") else {
+        let Some(rest) = url.strip_prefix(if https { &b"https://"[..] } else { &b"http://"[..] }) else {
             return Err(Error::AddrInvalid);
         };
         let slash = rest.iter().position(|&c| c == b'/').unwrap_or(rest.len());
@@ -184,22 +165,49 @@ impl Server {
             return Err(Error::AddrInvalid);
         }
         // All the addresses of the host
-        let addrs = lookup(authority, true, HTTP_PORT)?.into_iter().map(Address::Tcp).collect();
+        let addrs = lookup(authority, true, if https { HTTPS_PORT } else { HTTP_PORT })?
+            .into_iter()
+            .map(Address::Tcp)
+            .collect();
+
+        // The certificate of an https server is verified for the host of the URL, an IP address without its brackets
+        // or a name
+        let tls_name = https.then(|| {
+            let host = match authority.strip_prefix(b"[") {
+                Some(rest) => &rest[..rest.iter().position(|&c| c == b']').unwrap_or(rest.len())],
+                None => &authority[..authority.iter().position(|&c| c == b':').unwrap_or(authority.len())],
+            };
+            String::from_utf8_lossy(host).into_owned()
+        });
+        #[cfg(feature = "https")]
+        let tls = if https { Some(super::tls::client_config(ca_file)?) } else { None };
+        #[cfg(not(feature = "https"))]
+        {
+            let _ = ca_file;
+            if https {
+                return Err(Error::NotSupported);
+            }
+        }
 
         // The prefix of the paths, without a trailing slash
         let mut prefix_len = prefix.len();
         while prefix_len > 0 && prefix[prefix_len - 1] == b'/' {
             prefix_len -= 1;
         }
-        Ok(Server { addrs, host: authority.to_vec(), path_prefix: prefix[..prefix_len].to_vec() })
+        Ok(Server {
+            addrs,
+            host: authority.to_vec(),
+            path_prefix: prefix[..prefix_len].to_vec(),
+            #[cfg(feature = "https")]
+            tls,
+            tls_name,
+        })
     }
 }
 
-/// A connection to a server.
-enum Stream {
+/// A connection to a server over TCP.
+pub(super) enum Stream {
     Tcp(TcpStream),
-    #[cfg(all(unix, not(target_os = "espidf")))]
-    Unix(UnixStream),
 }
 
 impl Stream {
@@ -208,16 +216,20 @@ impl Stream {
     fn connect(addr: &Address) -> Option<Stream> {
         let stream = match addr {
             Address::Tcp(addr) => Stream::Tcp(TcpStream::connect_timeout(addr, TIMEOUT).ok()?),
-            #[cfg(all(unix, not(target_os = "espidf")))]
-            Address::Unix(path) => Stream::Unix(UnixStream::connect(path).ok()?),
         };
         // As in csnet, a socket without the timeouts is still used
         let _ = match &stream {
             Stream::Tcp(s) => s.set_read_timeout(Some(TIMEOUT)).and_then(|()| s.set_write_timeout(Some(TIMEOUT))),
-            #[cfg(all(unix, not(target_os = "espidf")))]
-            Stream::Unix(s) => s.set_read_timeout(Some(TIMEOUT)).and_then(|()| s.set_write_timeout(Some(TIMEOUT))),
         };
         Some(stream)
+    }
+
+    /// Makes the socket non-blocking.
+    #[cfg(feature = "https")]
+    pub(super) fn set_nonblocking(&self) -> std::io::Result<()> {
+        match self {
+            Stream::Tcp(s) => s.set_nonblocking(true),
+        }
     }
 
     /// Sends all of a buffer. An interrupted send is retried, and one that times out fails.
@@ -243,8 +255,6 @@ impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Stream::Tcp(s) => s.read(buf),
-            #[cfg(all(unix, not(target_os = "espidf")))]
-            Stream::Unix(s) => s.read(buf),
         }
     }
 }
@@ -253,8 +263,6 @@ impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Stream::Tcp(s) => s.write(buf),
-            #[cfg(all(unix, not(target_os = "espidf")))]
-            Stream::Unix(s) => s.write(buf),
         }
     }
 
@@ -417,7 +425,7 @@ fn parse_response(response: &[u8], closed: bool) -> Result<Parsed> {
 
 /// Receives a response until it is complete, which a server that keeps the connection open does not tell otherwise,
 /// and returns its body. The response is parsed again after each receive, as csnet does.
-fn receive_response(stream: &mut Stream) -> Result<Vec<u8>> {
+fn receive_response(conn: &mut Connection) -> Result<Vec<u8>> {
     let mut response = Vec::with_capacity(INITIAL_RESPONSE_SIZE);
     let mut chunk = [0u8; INITIAL_RESPONSE_SIZE];
     loop {
@@ -426,24 +434,23 @@ fn receive_response(stream: &mut Stream) -> Result<Vec<u8>> {
         if space == 0 {
             return Err(Error::ControlServiceResponseInvalid);
         }
-        // An interrupted receive is retried, and one that times out fails
-        let received = match stream.read(&mut chunk[..space.min(INITIAL_RESPONSE_SIZE)]) {
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return Err(Error::ControlServiceRequestFail),
-        };
+        let (received, truncated) = conn.receive(&mut chunk[..space.min(INITIAL_RESPONSE_SIZE)])?;
         response.extend_from_slice(&chunk[..received]);
-        if let Parsed::Complete(body) = parse_response(&response, received == 0)? {
-            return Ok(body);
+        // A body that ends with the connection is not complete without close_notify over TLS
+        match parse_response(&response, received == 0 && !truncated)? {
+            Parsed::Complete(body) => return Ok(body),
+            Parsed::Incomplete if truncated => return Err(Error::ControlServiceResponseInvalid),
+            Parsed::Incomplete => {}
         }
     }
 }
 
 /// Calls a procedure, for example `/scion.endhost.v1.UnderlayService/ListUnderlays`, with a request message, at the
 /// first address of the server that accepts the connection. Returns the message of the response, or
-/// [`Error::ControlServiceConnectFail`] if no address accepts the connection. The connection, and each send and
-/// receive, time out after 10 s, as the sockets of csnet do. The response ends with its Content-Length or its last
-/// chunk, or else when the server closes the connection, and has to follow RFC 9112.
+/// [`Error::ControlServiceConnectFail`] if no address accepts the connection, or if the TLS handshake with an https
+/// server fails, for example as its certificate cannot be verified. The connection, and each send and receive, time
+/// out after 10 s, as the sockets of csnet do. The response ends with its Content-Length or its last chunk, or else
+/// when the server closes the connection, and has to follow RFC 9112.
 pub fn call(server: &Server, procedure: &str, request: &[u8]) -> Result<Vec<u8>> {
     let mut header = Vec::new();
     header.extend_from_slice(b"POST ");
@@ -460,10 +467,70 @@ pub fn call(server: &Server, procedure: &str, request: &[u8]) -> Result<Vec<u8>>
         .as_bytes(),
     );
 
-    let mut stream = connect_to_server(server).ok_or(Error::ControlServiceConnectFail)?;
-    stream.send_all(&header)?;
-    stream.send_all(request)?;
-    receive_response(&mut stream)
+    let stream = connect_to_server(server).ok_or(Error::ControlServiceConnectFail)?;
+    let mut conn = match (&server.tls_name, server_tls(server)) {
+        #[cfg(feature = "https")]
+        (Some(name), Some(config)) => {
+            Connection::Tls(Box::new(super::tls::TlsStream::handshake(stream, config, name)?))
+        }
+        _ => Connection::Plain(stream),
+    };
+    let result = conn.send_all(&header).and_then(|()| conn.send_all(request));
+    let result = result.and_then(|()| receive_response(&mut conn));
+    conn.close();
+    result
+}
+
+/// The TLS configuration of an https server.
+#[cfg(feature = "https")]
+fn server_tls(server: &Server) -> Option<&Arc<rustls::ClientConfig>> {
+    server.tls.as_ref()
+}
+
+#[cfg(not(feature = "https"))]
+fn server_tls(_: &Server) -> Option<()> {
+    None
+}
+
+/// A connection to a server, over TLS for an https server.
+enum Connection {
+    Plain(Stream),
+    #[cfg(feature = "https")]
+    Tls(Box<super::tls::TlsStream>),
+}
+
+impl Connection {
+    fn send_all(&mut self, buf: &[u8]) -> Result<()> {
+        match self {
+            Connection::Plain(stream) => stream.send_all(buf),
+            #[cfg(feature = "https")]
+            Connection::Tls(tls) => tls.send_all(buf),
+        }
+    }
+
+    /// Receives some bytes. Returns their number, 0 once the server has closed the connection, and whether a TLS
+    /// connection was closed without close_notify. An interrupted receive is retried, and one that times out fails.
+    fn receive(&mut self, buf: &mut [u8]) -> Result<(usize, bool)> {
+        match self {
+            Connection::Plain(stream) => loop {
+                match stream.read(buf) {
+                    Ok(n) => return Ok((n, false)),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => return Err(Error::ControlServiceRequestFail),
+                }
+            },
+            #[cfg(feature = "https")]
+            Connection::Tls(tls) => tls.receive(buf),
+        }
+    }
+
+    /// Ends a TLS connection with close_notify, best effort.
+    fn close(&mut self) {
+        #[cfg(feature = "https")]
+        if let Connection::Tls(tls) = self {
+            tls.close();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -476,7 +543,7 @@ mod tests {
     const PROCEDURE: &str = "/scion.endhost.v1.UnderlayService/ListUnderlays";
 
     fn server(url: &str) -> Result<Server> {
-        Server::new(url.as_bytes())
+        Server::new(url.as_bytes(), None)
     }
 
     #[test]
@@ -496,15 +563,9 @@ mod tests {
     }
 
     #[test]
-    fn server_init_unix_socket() {
-        let server = server("unix:/run/scion/endhost.sock").unwrap();
-        assert_eq!(server.addrs, [Address::Unix(PathBuf::from("/run/scion/endhost.sock"))]);
-    }
-
-    #[test]
     fn server_init_invalid_urls() {
-        assert_eq!(server("https://10.0.0.1").unwrap_err(), Error::NotSupported);
-        for url in ["ftp://10.0.0.1", "http://10.0.0.1:65536", "http://[::1", "http://", "unix:"] {
+        // Unix sockets are not supported
+        for url in ["ftp://10.0.0.1", "http://10.0.0.1:65536", "http://[::1", "http://", "unix:/run/scion/endhost.sock"] {
             assert_eq!(server(url).unwrap_err(), Error::AddrInvalid, "{url}");
         }
     }
@@ -590,15 +651,15 @@ mod tests {
 
     // Calls the procedure on a mock server that answers with a response, and keeps the connection open if it should,
     // and checks the result
-    fn assert_call_keep_open(response: Option<&str>, unix_socket: bool, keep_open: bool, expected: Result<&str>) {
-        let path = if unix_socket { PROCEDURE.to_string() } else { format!("/api{PROCEDURE}") };
+    fn assert_call_keep_open(response: Option<&str>, keep_open: bool, expected: Result<&str>) {
+        let path = format!("/api{PROCEDURE}");
         let request = [0x08, 0x01];
         let reply = MockReply {
             request: Some(request.to_vec()),
             keep_open,
             ..MockReply::new(&path, response.map(|r| r.as_bytes().to_vec()))
         };
-        let mock = MockServer::start(vec![reply], unix_socket);
+        let mock = MockServer::start(vec![reply]);
 
         let server = server(&mock.url).unwrap();
         let result = call(&server, PROCEDURE, &request);
@@ -607,32 +668,26 @@ mod tests {
         assert_eq!(result, expected.map(|m| m.as_bytes().to_vec()), "{response:?}");
     }
 
-    fn assert_call(response: Option<&str>, unix_socket: bool, expected: Result<&str>) {
-        assert_call_keep_open(response, unix_socket, false, expected);
+    fn assert_call(response: Option<&str>, expected: Result<&str>) {
+        assert_call_keep_open(response, false, expected);
     }
 
     #[test]
     fn call_content_length() {
-        assert_call(Some("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello"), false, Ok("hello"));
+        assert_call(Some("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello"), Ok("hello"));
     }
 
     #[test]
     fn call_chunked() {
         assert_call(
             Some("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2;ext=1\r\nlo\r\n0\r\n\r\n"),
-            false,
             Ok("hello"),
         );
     }
 
     #[test]
     fn call_until_closed() {
-        assert_call(Some("HTTP/1.1 200 OK\r\nContent-Type: application/proto\r\n\r\nhello"), false, Ok("hello"));
-    }
-
-    #[test]
-    fn call_unix_socket() {
-        assert_call(Some("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"), true, Ok("hello"));
+        assert_call(Some("HTTP/1.1 200 OK\r\nContent-Type: application/proto\r\n\r\nhello"), Ok("hello"));
     }
 
     #[test]
@@ -642,7 +697,6 @@ mod tests {
                 "HTTP/1.1 501 Not Implemented\r\nContent-Type: application/json\r\nContent-Length: 24\r\n\r\n\
                  {\"code\":\"unimplemented\"}",
             ),
-            false,
             Err(Error::ControlServiceError),
         );
     }
@@ -650,31 +704,28 @@ mod tests {
     #[test]
     fn call_invalid_responses() {
         let invalid = Err(Error::ControlServiceResponseInvalid);
-        assert_call(Some("this is not http, it is some plain text of a server"), false, invalid);
-        assert_call(Some("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello"), false, invalid);
-        assert_call(Some("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nhello\r\n0\r\n\r\n"), false, invalid);
+        assert_call(Some("this is not http, it is some plain text of a server"), invalid);
+        assert_call(Some("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello"), invalid);
+        assert_call(Some("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nhello\r\n0\r\n\r\n"), invalid);
     }
 
     // A server that keeps the connection open after its response, which ends with its length or its last chunk
     #[test]
     fn call_connection_kept_open() {
-        assert_call_keep_open(Some("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"), false, true, Ok("hello"));
-        assert_call_keep_open(Some("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), false, true, Ok(""));
+        assert_call_keep_open(Some("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"), true, Ok("hello"));
+        assert_call_keep_open(Some("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), true, Ok(""));
         assert_call_keep_open(
             Some("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
-            false,
             true,
             Ok("hello"),
         );
         assert_call_keep_open(
             Some("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\nTrailer: 1\r\n\r\n"),
-            false,
             true,
             Ok("hello"),
         );
         assert_call_keep_open(
             Some("HTTP/1.1 501 Not Implemented\r\nContent-Length: 24\r\n\r\n{\"code\":\"unimplemented\"}"),
-            false,
             true,
             Err(Error::ControlServiceError),
         );
@@ -754,7 +805,7 @@ mod tests {
 
     #[test]
     fn call_closed_without_answer() {
-        assert_call(None, false, Err(Error::ControlServiceRequestFail));
+        assert_call(None, Err(Error::ControlServiceRequestFail));
     }
 
     // An address of the loopback interface where nothing listens, as the listening socket is closed
@@ -768,7 +819,7 @@ mod tests {
     fn call_second_address() {
         // A mock server that answers one call
         let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec();
-        let mock = MockServer::start(vec![MockReply::new(&format!("/api{PROCEDURE}"), Some(response))], false);
+        let mock = MockServer::start(vec![MockReply::new(&format!("/api{PROCEDURE}"), Some(response))]);
 
         // The URL of the mock server has one address, which comes second, after an address where nothing listens
         let mut server = server(&mock.url).unwrap();

@@ -105,8 +105,8 @@ src/control_plane/pki/{der,cert,cert_chain,trc}.rs   the control-plane PKI: a DE
 src/control_plane/network_trcs.rs                    the TRCs of a network (Network::load_trcs, verify_chain,
                                                      fetch_chain, update_trcs); segment.rs verifies the AS entries
 src/data_plane/path_cache.rs                         the paths of the destinations of unconnected sends
-src/quic/{mod,crypto,session}.rs, ffi/quic.rs        scion_quic (feature `quic`): quinn-proto + rustls with a
-                                                     RustCrypto provider
+src/quic/{mod,session}.rs, ffi/quic.rs              scion_quic (feature `quic`): quinn-proto + rustls with the
+                                                     RustCrypto provider of src/crypto.rs
 tests/unit/quic, tests/unit/data_plane/socket_fixture.c   the C QUIC tests of csnet, run against the Rust client
 ```
 
@@ -136,4 +136,7 @@ src/control_plane/segment.rs                         the conversion and verifica
 src/control_plane/endhost/                           the endhost API as the API of the control plane: the ConnectRPC
                                                      client over HTTP/1.1 (connectrpc.rs, std sockets), its requests
                                                      (mod.rs) and Topology::from_endhost_api (topology_api.rs)
+src/crypto.rs, control_plane/endhost/tls.rs          https URLs of the endhost API (feature `https`, default): TLS 1.2
+                                                     and 1.3 with rustls and the RustCrypto provider (ECDSA only),
+                                                     trusting a CA file, SSL_CERT_FILE or the system bundle
 ```

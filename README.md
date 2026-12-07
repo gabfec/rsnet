@@ -81,11 +81,19 @@ The function that creates the topology of the local AS chooses the API of the co
   file of the AS that `scion_bootstrap()` can fetch.
 - `scion_topology_from_endhost_api()` (`Topology::from_endhost_api` in Rust) uses the
   [SCION endhost API](https://docs.scion.org/en/latest/dev/design/endhost-api.html), which tells the library the
-  routers of the AS, with its URL, `http://<host>[:<port>][/<prefix>]` or `unix:<path>`. The library does not use TLS,
-  so the endhost API must be reached over a trusted network or a Unix socket.
+  routers of the AS, with its URL, `https://<host>[:<port>]` or `http://<host>[:<port>]`. Over https, the library
+  verifies the certificate of the endhost API with the CA certificates of the system (`SSL_CERT_FILE`, or the CA bundle
+  of the system), or with those of a PEM file with `scion_topology_from_endhost_api_with_ca()`
+  (`Topology::from_endhost_api_with_ca`), which the ESP32 needs. Plain http does not authenticate the endhost API,
+  which must then be reached over a trusted network, such as the loopback interface of the host.
 
 Only these functions refer to the code of their API, so a statically linked application contains only the APIs that it
-uses, and an application with only the endhost API does not contain the HTTP/2 client of the control service.
+uses: an application with only the endhost API does not contain the HTTP/2 client of the control service, and one with
+only the topology file does not contain the endhost API and its TLS.
+
+TLS is rustls with a crypto provider of RustCrypto crates (the cargo feature `https`, on by default), see
+`src/crypto.rs`. Unlike csnet with mbedTLS, it verifies only ECDSA certificates (P-256 and P-384): the certificate of
+an https endhost API and the CAs of its chain have to be ECDSA, as no RSA crate is available to the library.
 
 ## Local SCION Network Setup
 

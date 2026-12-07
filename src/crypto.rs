@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A rustls crypto provider for QUIC, built from RustCrypto crates, which build for every target of the library
-//! including the ESP32 (ring and aws-lc-rs do not). It has what a QUIC client needs: the TLS 1.3 cipher suites
-//! AES-128-GCM-SHA256 and ChaCha20-Poly1305-SHA256 with their QUIC packet and header protection, the key exchange
-//! secp256r1, and the ECDSA signatures of server certificates (P-256 and P-384).
-//!
-//! The record layer of TLS over TCP is not used by QUIC, so its encrypters and decrypters refuse to work.
+//! A rustls crypto provider built from RustCrypto crates, which build for every target of the library including the
+//! ESP32 (ring and aws-lc-rs do not). It has what the clients of the library need: the TLS 1.3 cipher suites
+//! AES-128-GCM-SHA256 and ChaCha20-Poly1305-SHA256, with their QUIC packet and header protection for the QUIC client
+//! (feature `quic`), the TLS 1.2 cipher suites ECDHE-ECDSA with AES-128-GCM and ChaCha20-Poly1305 for the https
+//! client of the endhost API, the key exchange secp256r1, and the ECDSA signatures of server certificates (P-256 and
+//! P-384). RSA is not supported, as no RSA crate is available to the library.
 
 use std::sync::Arc;
 
@@ -26,24 +26,30 @@ use aes_gcm::Aes128Gcm;
 use chacha20poly1305::ChaCha20Poly1305;
 use p256::ecdsa::signature::hazmat::PrehashVerifier;
 use rustls::crypto::cipher::{
-    AeadKey, InboundOpaqueMessage, InboundPlainMessage, Iv, MessageDecrypter, MessageEncrypter, Nonce,
-    OutboundOpaqueMessage, OutboundPlainMessage, Tls13AeadAlgorithm, UnsupportedOperationError,
+    AeadKey, InboundOpaqueMessage, InboundPlainMessage, Iv, KeyBlockShape, MessageDecrypter, MessageEncrypter, Nonce,
+    OutboundOpaqueMessage, OutboundPlainMessage, PrefixedPayload, Tls12AeadAlgorithm, Tls13AeadAlgorithm,
+    UnsupportedOperationError, make_tls12_aad, make_tls13_aad,
 };
 use rustls::crypto::{
-    ActiveKeyExchange, CryptoProvider, GetRandomFailed, KeyProvider, SecureRandom, SharedSecret, SupportedKxGroup,
-    WebPkiSupportedAlgorithms, hash, hmac, tls13::HkdfUsingHmac,
+    ActiveKeyExchange, CryptoProvider, GetRandomFailed, KeyExchangeAlgorithm, KeyProvider, SecureRandom, SharedSecret,
+    SupportedKxGroup, WebPkiSupportedAlgorithms, hash, hmac, tls12::PrfUsingHmac, tls13::HkdfUsingHmac,
 };
 use rustls::pki_types::{AlgorithmIdentifier, InvalidSignature, PrivateKeyDer, SignatureVerificationAlgorithm, alg_id};
 use rustls::{
-    CipherSuite, CipherSuiteCommon, ConnectionTrafficSecrets, Error, NamedGroup, SignatureScheme, SupportedCipherSuite,
-    Tls13CipherSuite, quic,
+    CipherSuite, CipherSuiteCommon, ConnectionTrafficSecrets, ContentType, Error, NamedGroup, ProtocolVersion,
+    SignatureScheme, SupportedCipherSuite, Tls12CipherSuite, Tls13CipherSuite, quic,
 };
 use sha2::Digest;
 
 /// The crypto provider.
 pub fn provider() -> CryptoProvider {
     CryptoProvider {
-        cipher_suites: vec![TLS13_AES_128_GCM_SHA256, TLS13_CHACHA20_POLY1305_SHA256],
+        cipher_suites: vec![
+            TLS13_AES_128_GCM_SHA256,
+            TLS13_CHACHA20_POLY1305_SHA256,
+            TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        ],
         kx_groups: vec![&Secp256r1],
         signature_verification_algorithms: SIGNATURE_ALGORITHMS,
         secure_random: &Random,
@@ -136,6 +142,16 @@ static HKDF_SHA256: HkdfUsingHmac<'static> = HkdfUsingHmac(&HmacSha256);
 // ---------------------------------------------------------------------------------------------------------------
 // Cipher suites
 
+// The QUIC algorithms of the TLS 1.3 cipher suites, without the QUIC client
+#[cfg(feature = "quic")]
+const QUIC_AES_128_GCM: Option<&'static dyn quic::Algorithm> = Some(&QuicAlgorithm::Aes128Gcm);
+#[cfg(feature = "quic")]
+const QUIC_CHACHA20_POLY1305: Option<&'static dyn quic::Algorithm> = Some(&QuicAlgorithm::ChaCha20Poly1305);
+#[cfg(not(feature = "quic"))]
+const QUIC_AES_128_GCM: Option<&'static dyn quic::Algorithm> = None;
+#[cfg(not(feature = "quic"))]
+const QUIC_CHACHA20_POLY1305: Option<&'static dyn quic::Algorithm> = None;
+
 /// TLS13_AES_128_GCM_SHA256, which QUIC also uses for the Initial packets.
 pub static TLS13_AES_128_GCM_SHA256: SupportedCipherSuite = SupportedCipherSuite::Tls13(&Tls13CipherSuite {
     common: CipherSuiteCommon {
@@ -144,8 +160,8 @@ pub static TLS13_AES_128_GCM_SHA256: SupportedCipherSuite = SupportedCipherSuite
         confidentiality_limit: 1 << 23,
     },
     hkdf_provider: &HKDF_SHA256,
-    aead_alg: &NoRecordLayer(16),
-    quic: Some(&QuicAlgorithm::Aes128Gcm),
+    aead_alg: &AeadAlgorithm::Aes128Gcm,
+    quic: QUIC_AES_128_GCM,
 });
 
 /// TLS13_CHACHA20_POLY1305_SHA256.
@@ -156,52 +172,238 @@ pub static TLS13_CHACHA20_POLY1305_SHA256: SupportedCipherSuite = SupportedCiphe
         confidentiality_limit: u64::MAX,
     },
     hkdf_provider: &HKDF_SHA256,
-    aead_alg: &NoRecordLayer(32),
-    quic: Some(&QuicAlgorithm::ChaCha20Poly1305),
+    aead_alg: &AeadAlgorithm::ChaCha20Poly1305,
+    quic: QUIC_CHACHA20_POLY1305,
 });
 
-/// The AEAD of the TLS record layer, which QUIC does not use: it only knows the length of the key.
-struct NoRecordLayer(usize);
+static TLS12_ECDSA_SCHEMES: &[SignatureScheme] =
+    &[SignatureScheme::ECDSA_NISTP384_SHA384, SignatureScheme::ECDSA_NISTP256_SHA256];
 
-struct NoRecords;
+/// TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 of TLS 1.2.
+pub static TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256: SupportedCipherSuite =
+    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
+        common: CipherSuiteCommon {
+            suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            hash_provider: &Sha256Hash,
+            confidentiality_limit: 1 << 24,
+        },
+        kx: KeyExchangeAlgorithm::ECDHE,
+        sign: TLS12_ECDSA_SCHEMES,
+        aead_alg: &AeadAlgorithm::Aes128Gcm,
+        prf_provider: &PrfUsingHmac(&HmacSha256),
+    });
 
-impl MessageEncrypter for NoRecords {
-    fn encrypt(&mut self, _: OutboundPlainMessage<'_>, _: u64) -> Result<OutboundOpaqueMessage, Error> {
-        Err(Error::EncryptError)
+/// TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 of TLS 1.2.
+pub static TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256: SupportedCipherSuite =
+    SupportedCipherSuite::Tls12(&Tls12CipherSuite {
+        common: CipherSuiteCommon {
+            suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            hash_provider: &Sha256Hash,
+            confidentiality_limit: u64::MAX,
+        },
+        kx: KeyExchangeAlgorithm::ECDHE,
+        sign: TLS12_ECDSA_SCHEMES,
+        aead_alg: &AeadAlgorithm::ChaCha20Poly1305,
+        prf_provider: &PrfUsingHmac(&HmacSha256),
+    });
+
+// ---------------------------------------------------------------------------------------------------------------
+// The record layer of TLS over TCP, see RFC 8446, section 5.2 and RFC 5288 and RFC 7905 for TLS 1.2
+
+const TAG_LEN: usize = 16;
+/// The largest plaintext of a record.
+const MAX_FRAGMENT_LEN: usize = 16384;
+/// The explicit part of the nonce of AES-GCM in TLS 1.2.
+const GCM_EXPLICIT_NONCE_LEN: usize = 8;
+
+/// The AEAD of a cipher suite.
+#[derive(Clone, Copy)]
+enum AeadAlgorithm {
+    Aes128Gcm,
+    ChaCha20Poly1305,
+}
+
+impl AeadAlgorithm {
+    fn key_len(self) -> usize {
+        match self {
+            AeadAlgorithm::Aes128Gcm => 16,
+            AeadAlgorithm::ChaCha20Poly1305 => 32,
+        }
+    }
+
+    fn aead(self, key: &AeadKey) -> Aead {
+        match self {
+            AeadAlgorithm::Aes128Gcm => Aead::Aes128Gcm(Box::new(Aes128Gcm::new_from_slice(key.as_ref()).unwrap())),
+            AeadAlgorithm::ChaCha20Poly1305 => {
+                Aead::ChaCha20Poly1305(Box::new(ChaCha20Poly1305::new_from_slice(key.as_ref()).unwrap()))
+            }
+        }
+    }
+
+    fn secrets(self, key: AeadKey, iv: Iv) -> ConnectionTrafficSecrets {
+        match self {
+            AeadAlgorithm::Aes128Gcm => ConnectionTrafficSecrets::Aes128Gcm { key, iv },
+            AeadAlgorithm::ChaCha20Poly1305 => ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv },
+        }
+    }
+}
+
+/// The encrypter or decrypter of the records of a direction.
+struct RecordKey {
+    aead: Aead,
+    iv: Iv,
+    /// Whether the record has the explicit nonce of AES-GCM in TLS 1.2.
+    explicit_nonce: bool,
+}
+
+/// TLS 1.3, whose records have the content type at the end of their plaintext.
+struct Tls13Record(RecordKey);
+
+impl MessageEncrypter for Tls13Record {
+    fn encrypt(&mut self, msg: OutboundPlainMessage<'_>, seq: u64) -> Result<OutboundOpaqueMessage, Error> {
+        let total_len = self.encrypted_payload_len(msg.payload.len());
+        let mut payload = PrefixedPayload::with_capacity(total_len);
+        payload.extend_from_chunks(&msg.payload);
+        payload.extend_from_slice(&msg.typ.to_array());
+        let nonce = Nonce::new(&self.0.iv, seq).0;
+        let tag = self.0.aead.encrypt(&nonce, &make_tls13_aad(total_len), payload.as_mut()).ok_or(Error::EncryptError)?;
+        payload.extend_from_slice(&tag);
+        Ok(OutboundOpaqueMessage::new(ContentType::ApplicationData, ProtocolVersion::TLSv1_2, payload))
     }
 
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
-        payload_len + 1 + 16
+        payload_len + 1 + TAG_LEN
     }
 }
 
-impl MessageDecrypter for NoRecords {
-    fn decrypt<'a>(&mut self, _: InboundOpaqueMessage<'a>, _: u64) -> Result<InboundPlainMessage<'a>, Error> {
-        Err(Error::DecryptError)
+impl MessageDecrypter for Tls13Record {
+    fn decrypt<'a>(&mut self, mut msg: InboundOpaqueMessage<'a>, seq: u64) -> Result<InboundPlainMessage<'a>, Error> {
+        let payload = &mut msg.payload;
+        let plain_len = payload.len().checked_sub(TAG_LEN).ok_or(Error::DecryptError)?;
+        let aad = make_tls13_aad(payload.len());
+        let nonce = Nonce::new(&self.0.iv, seq).0;
+        let (plain, tag) = payload.split_at_mut(plain_len);
+        if !self.0.aead.decrypt(&nonce, &aad, plain, tag) {
+            return Err(Error::DecryptError);
+        }
+        payload.truncate(plain_len);
+        msg.into_tls13_unpadded_message()
     }
 }
 
-impl Tls13AeadAlgorithm for NoRecordLayer {
-    fn encrypter(&self, _: AeadKey, _: Iv) -> Box<dyn MessageEncrypter> {
-        Box::new(NoRecords)
+impl Tls13AeadAlgorithm for AeadAlgorithm {
+    fn encrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageEncrypter> {
+        Box::new(Tls13Record(RecordKey { aead: self.aead(&key), iv, explicit_nonce: false }))
     }
 
-    fn decrypter(&self, _: AeadKey, _: Iv) -> Box<dyn MessageDecrypter> {
-        Box::new(NoRecords)
+    fn decrypter(&self, key: AeadKey, iv: Iv) -> Box<dyn MessageDecrypter> {
+        Box::new(Tls13Record(RecordKey { aead: self.aead(&key), iv, explicit_nonce: false }))
     }
 
     fn key_len(&self) -> usize {
-        self.0
+        AeadAlgorithm::key_len(*self)
     }
 
-    fn extract_keys(&self, _: AeadKey, _: Iv) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
-        Err(UnsupportedOperationError)
+    fn extract_keys(&self, key: AeadKey, iv: Iv) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
+        Ok(self.secrets(key, iv))
+    }
+}
+
+/// TLS 1.2, whose AES-GCM records start with the explicit part of the nonce.
+struct Tls12Record(RecordKey);
+
+impl MessageEncrypter for Tls12Record {
+    fn encrypt(&mut self, msg: OutboundPlainMessage<'_>, seq: u64) -> Result<OutboundOpaqueMessage, Error> {
+        let total_len = self.encrypted_payload_len(msg.payload.len());
+        let mut payload = PrefixedPayload::with_capacity(total_len);
+        let nonce = Nonce::new(&self.0.iv, seq).0;
+        let explicit_len = if self.0.explicit_nonce { GCM_EXPLICIT_NONCE_LEN } else { 0 };
+        payload.extend_from_slice(&nonce[4..4 + explicit_len]);
+        payload.extend_from_chunks(&msg.payload);
+        let aad = make_tls12_aad(seq, msg.typ, msg.version, msg.payload.len());
+        let tag = self.0.aead.encrypt(&nonce, &aad, &mut payload.as_mut()[explicit_len..]).ok_or(Error::EncryptError)?;
+        payload.extend_from_slice(&tag);
+        Ok(OutboundOpaqueMessage::new(msg.typ, msg.version, payload))
+    }
+
+    fn encrypted_payload_len(&self, payload_len: usize) -> usize {
+        payload_len + if self.0.explicit_nonce { GCM_EXPLICIT_NONCE_LEN } else { 0 } + TAG_LEN
+    }
+}
+
+impl MessageDecrypter for Tls12Record {
+    fn decrypt<'a>(&mut self, mut msg: InboundOpaqueMessage<'a>, seq: u64) -> Result<InboundPlainMessage<'a>, Error> {
+        let explicit_len = if self.0.explicit_nonce { GCM_EXPLICIT_NONCE_LEN } else { 0 };
+        let payload = &mut msg.payload;
+        let plain_len = payload.len().checked_sub(explicit_len + TAG_LEN).ok_or(Error::DecryptError)?;
+        let mut nonce = Nonce::new(&self.0.iv, seq).0;
+        if self.0.explicit_nonce {
+            nonce[4..].copy_from_slice(&payload[..GCM_EXPLICIT_NONCE_LEN]);
+        }
+        let aad = make_tls12_aad(seq, msg.typ, msg.version, plain_len);
+        let (plain, tag) = payload[explicit_len..].split_at_mut(plain_len);
+        if !self.0.aead.decrypt(&nonce, &aad, plain, tag) {
+            return Err(Error::DecryptError);
+        }
+        if plain_len > MAX_FRAGMENT_LEN {
+            return Err(Error::PeerSentOversizedRecord);
+        }
+        payload.copy_within(explicit_len..explicit_len + plain_len, 0);
+        payload.truncate(plain_len);
+        Ok(msg.into_plain_message())
+    }
+}
+
+impl AeadAlgorithm {
+    /// The IV of a direction of TLS 1.2: the fixed IV, and for AES-GCM the explicit nonce of the first record, whose
+    /// later explicit nonces are the sequence numbers XORed into it.
+    fn tls12_iv(self, iv: &[u8], explicit: &[u8]) -> Iv {
+        let mut full = [0u8; 12];
+        match self {
+            AeadAlgorithm::Aes128Gcm => {
+                full[..4].copy_from_slice(iv);
+                full[4..].copy_from_slice(explicit);
+            }
+            AeadAlgorithm::ChaCha20Poly1305 => full.copy_from_slice(iv),
+        }
+        Iv::new(full)
+    }
+
+    fn tls12_key(self, key: &AeadKey, iv: Iv) -> RecordKey {
+        RecordKey { aead: self.aead(key), iv, explicit_nonce: matches!(self, AeadAlgorithm::Aes128Gcm) }
+    }
+}
+
+impl Tls12AeadAlgorithm for AeadAlgorithm {
+    fn encrypter(&self, key: AeadKey, iv: &[u8], explicit: &[u8]) -> Box<dyn MessageEncrypter> {
+        Box::new(Tls12Record(self.tls12_key(&key, self.tls12_iv(iv, explicit))))
+    }
+
+    fn decrypter(&self, key: AeadKey, iv: &[u8]) -> Box<dyn MessageDecrypter> {
+        // The explicit nonce of each record replaces the last 8 bytes
+        Box::new(Tls12Record(self.tls12_key(&key, self.tls12_iv(iv, &[0u8; GCM_EXPLICIT_NONCE_LEN]))))
+    }
+
+    fn key_block_shape(&self) -> KeyBlockShape {
+        match self {
+            AeadAlgorithm::Aes128Gcm => KeyBlockShape { enc_key_len: 16, fixed_iv_len: 4, explicit_nonce_len: 8 },
+            AeadAlgorithm::ChaCha20Poly1305 => {
+                KeyBlockShape { enc_key_len: 32, fixed_iv_len: 12, explicit_nonce_len: 0 }
+            }
+        }
+    }
+
+    fn extract_keys(
+        &self, key: AeadKey, iv: &[u8], explicit: &[u8],
+    ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
+        Ok(self.secrets(key, self.tls12_iv(iv, explicit)))
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // QUIC packet and header protection, see RFC 9001, section 5
 
+#[cfg(feature = "quic")]
 #[derive(Clone, Copy)]
 enum QuicAlgorithm {
     Aes128Gcm,
@@ -238,10 +440,12 @@ impl Aead {
 }
 
 /// Encrypts with AES-128-GCM under a fixed key and nonce, for the integrity tag of Retry packets.
+#[cfg(feature = "quic")]
 pub fn aes128gcm_tag(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8]) -> Option<[u8; 16]> {
     Aead::Aes128Gcm(Box::new(Aes128Gcm::new(key.into()))).encrypt(nonce, aad, &mut [])
 }
 
+#[cfg(feature = "quic")]
 struct PacketKey {
     aead: Aead,
     iv: Iv,
@@ -249,6 +453,7 @@ struct PacketKey {
     integrity_limit: u64,
 }
 
+#[cfg(feature = "quic")]
 impl quic::PacketKey for PacketKey {
     fn encrypt_in_place(&self, packet_number: u64, header: &[u8], payload: &mut [u8]) -> Result<quic::Tag, Error> {
         let nonce = Nonce::new(&self.iv, packet_number).0;
@@ -281,11 +486,13 @@ impl quic::PacketKey for PacketKey {
     }
 }
 
+#[cfg(feature = "quic")]
 enum HeaderKey {
     Aes128(Box<aes::Aes128>),
     ChaCha20([u8; 32]),
 }
 
+#[cfg(feature = "quic")]
 impl HeaderKey {
     // The mask of a sample, see RFC 9001, section 5.4
     fn mask(&self, sample: &[u8]) -> Result<[u8; 5], Error> {
@@ -323,6 +530,7 @@ impl HeaderKey {
     }
 }
 
+#[cfg(feature = "quic")]
 impl quic::HeaderProtectionKey for HeaderKey {
     fn encrypt_in_place(&self, sample: &[u8], first: &mut u8, packet_number: &mut [u8]) -> Result<(), Error> {
         self.apply(sample, first, packet_number, false)
@@ -337,6 +545,7 @@ impl quic::HeaderProtectionKey for HeaderKey {
     }
 }
 
+#[cfg(feature = "quic")]
 impl quic::Algorithm for QuicAlgorithm {
     fn packet_key(&self, key: AeadKey, iv: Iv) -> Box<dyn quic::PacketKey> {
         let (aead, confidentiality_limit, integrity_limit) = match self {
@@ -453,8 +662,9 @@ impl SignatureVerificationAlgorithm for EcdsaVerify {
 static SIGNATURE_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     all: &[&ECDSA_P256_SHA256, &ECDSA_P256_SHA384, &ECDSA_P384_SHA256, &ECDSA_P384_SHA384],
     mapping: &[
-        (SignatureScheme::ECDSA_NISTP256_SHA256, &[&ECDSA_P256_SHA256]),
-        (SignatureScheme::ECDSA_NISTP384_SHA384, &[&ECDSA_P384_SHA384]),
+        // TLS 1.2 does not tie the curve to the scheme
+        (SignatureScheme::ECDSA_NISTP256_SHA256, &[&ECDSA_P256_SHA256, &ECDSA_P384_SHA256]),
+        (SignatureScheme::ECDSA_NISTP384_SHA384, &[&ECDSA_P384_SHA384, &ECDSA_P256_SHA384]),
     ],
 };
 
@@ -489,11 +699,13 @@ impl KeyProvider for NoKeys {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "quic")]
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
     }
 
     // The protection of a packet with ChaCha20-Poly1305, RFC 9001, appendix A.5
+    #[cfg(feature = "quic")]
     #[test]
     fn chacha20_short_header_packet() {
         let key = hex("c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8");
@@ -526,6 +738,7 @@ mod tests {
         assert_eq!(packet_key.decrypt_in_place(pn, &header, &mut sealed).unwrap(), &[0x01]);
     }
 
+    #[cfg(feature = "quic")]
     #[test]
     fn retry_integrity_tag() {
         // RFC 9001, appendix A.4: the tag of a Retry packet

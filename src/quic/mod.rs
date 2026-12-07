@@ -19,7 +19,7 @@
 //! bytes, which fits the MTU of any SCION path. The stream is opened by the client once the handshake is done; data
 //! written before is queued.
 
-pub mod crypto;
+pub use crate::crypto;
 mod session;
 
 use std::collections::VecDeque;

@@ -22,7 +22,9 @@ The following examples are available:
 - `endhost_api`: Shows how to use the
   [SCION endhost API](https://docs.scion.org/en/latest/dev/design/endhost-api.html) of the local AS instead of a
   topology file: fetches the paths to an AS, e.g.
-  `cargo run --example endhost_api -- http://192.0.2.1:8080 2-ff00:0:222`. Requires an AS that offers the endhost API.
+  `cargo run --example endhost_api -- https://endhost.example.org 2-ff00:0:222`, or
+  `cargo run --example endhost_api -- --ca ca.pem https://192.0.2.1:8443 2-ff00:0:222` with the CA of a private PKI.
+  Requires an AS that offers the endhost API.
 
 - `choose_path`: Shows how to send a packet over a specific path in the network. Requires a running
   `scripts/run-testserver.sh`.

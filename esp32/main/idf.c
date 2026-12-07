@@ -22,7 +22,7 @@
 #include "esp_idf_version.h"
 #include "led_strip.h"
 
-#ifdef CONFIG_CSNET_QUIC
+#if defined(CONFIG_CSNET_QUIC) || defined(CONFIG_CSNET_ENDHOST_API)
 #include "freertos/FreeRTOS.h"
 #if ESP_IDF_VERSION > ESP_IDF_VERSION_VAL(5, 1, 0)
 #include "esp_netif_sntp.h"
@@ -50,9 +50,15 @@ const char *app_endhost_api_url(void)
 {
 	return CONFIG_CSNET_ENDHOST_API_URL;
 }
+
+// The CA file of an https endhost API, CONFIG_CSNET_ENDHOST_API_CA_FILE of the csnet example menu
+const char *app_endhost_api_ca_file(void)
+{
+	return CONFIG_CSNET_ENDHOST_API_CA_FILE;
+}
 #endif
 
-#ifdef CONFIG_CSNET_QUIC
+#if defined(CONFIG_CSNET_QUIC) || defined(CONFIG_CSNET_ENDHOST_API)
 // esp_netif_sntp_init() with ESP_NETIF_SNTP_DEFAULT_CONFIG(server). The server name must stay valid.
 esp_err_t app_netif_sntp_init(const char *server)
 {

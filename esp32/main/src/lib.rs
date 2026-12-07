@@ -113,15 +113,17 @@ pub extern "C" fn app_main() {
     // The Rust standard library, which rsnet uses, wakes up its event loop with an eventfd.
     esp_error_check!(unsafe { idf::esp_vfs_eventfd_register(&idf::EVENTFD_CONFIG_DEFAULT) });
 
-    #[cfg(feature = "quic")]
+    // The validity of certificates (of QUIC and of an https endhost API) and of SCION paths depends on the time
+    #[cfg(any(feature = "quic", feature = "endhost-api"))]
     {
-        // The validity of certificates and SCION paths depends on the time
         unsafe { idf::app_netif_sntp_init(c"pool.ntp.org".as_ptr()) };
         if idf::app_netif_sntp_sync_wait(15000) != idf::ESP_OK {
             println!("WARNING: time not synchronized");
         }
-        spawn_task("quic_example_task", quic_example_task);
     }
+
+    #[cfg(feature = "quic")]
+    spawn_task("quic_example_task", quic_example_task);
 
     #[cfg(not(feature = "quic"))]
     spawn_task("example_task", udp::example_task);

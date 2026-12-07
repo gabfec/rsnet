@@ -15,11 +15,13 @@
 //! A mock server of the endhost API for the tests, like `mock_server.c` of csnet: a thread answers one connection
 //! with each reply, in order.
 
+// Without the feature `https`, the TLS mode is left out
+#![cfg_attr(not(feature = "https"), allow(dead_code, unused_imports))]
+
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
-use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -39,19 +41,23 @@ pub struct MockReply {
     pub response: Option<Vec<u8>>,
     /// Whether the server keeps the connection open after the response, until the client closes it.
     pub keep_open: bool,
+    /// With TLS, whether the client rejects the certificate of the server, so that the handshake fails.
+    pub rejected: bool,
+    /// With TLS, whether the server closes the connection without close_notify.
+    pub no_close_notify: bool,
 }
 
 impl MockReply {
     pub fn new(path: &str, response: Option<Vec<u8>>) -> MockReply {
-        MockReply { path: path.to_string(), request: None, response, keep_open: false }
+        MockReply { path: path.to_string(), response, ..Default::default() }
     }
 }
 
 /// A server in a thread that answers one connection with each reply, in order.
 pub struct MockServer {
     pub url: String,
-    /// The path of the Unix socket, `None` for TCP.
-    unix_path: Option<PathBuf>,
+    /// The port on the loopback interface.
+    pub port: u16,
     thread: JoinHandle<()>,
 }
 
@@ -71,8 +77,8 @@ fn until_deadline<T>(mut accept: impl FnMut() -> Option<T>) -> T {
 }
 
 /// A connection to the mock server.
-trait Connection: Read + Write {}
-impl<T: Read + Write> Connection for T {}
+trait Connection: Read + Write + Send {}
+impl<T: Read + Write + Send> Connection for T {}
 
 /// Reads a request, its header and as many bytes of body as the header announces, and returns whether it is the
 /// request of the reply.
@@ -117,66 +123,196 @@ fn read_request(conn: &mut dyn Connection, reply: &MockReply) -> bool {
     })
 }
 
-impl MockServer {
-    /// Starts a mock server on a free port of the loopback interface, or on a Unix socket.
-    pub fn start(replies: Vec<MockReply>, unix_socket: bool) -> MockServer {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let accept: Box<dyn FnMut() -> Box<dyn Connection> + Send>;
-        let (url, unix_path) = if unix_socket {
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("rsnet-mock-{}-{n}.sock", std::process::id()));
-            let _ = std::fs::remove_file(&path);
-            let listener = UnixListener::bind(&path).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            accept = Box::new(move || {
-                let conn = until_deadline(|| listener.accept().ok().map(|(conn, _)| conn));
-                conn.set_nonblocking(false).unwrap();
-                conn.set_read_timeout(Some(TIME_LIMIT)).unwrap();
-                Box::new(conn)
-            });
-            (format!("unix:{}", path.display()), Some(path))
-        } else {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            listener.set_nonblocking(true).unwrap();
-            accept = Box::new(move || {
-                let conn = until_deadline(|| listener.accept().ok().map(|(conn, _)| conn));
-                conn.set_nonblocking(false).unwrap();
-                conn.set_read_timeout(Some(TIME_LIMIT)).unwrap();
-                Box::new(conn)
-            });
-            (format!("http://127.0.0.1:{port}/api"), None)
-        };
+/// A connection that the mock server accepted, over TLS if the server has a TLS configuration.
+enum MockConnection {
+    Plain(Box<dyn Connection>),
+    #[cfg(feature = "https")]
+    Tls(Box<rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>>),
+}
 
-        let mut accept = accept;
-        let thread = thread::spawn(move || {
-            let bad_request = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
-            let mut all_expected = true;
-            for reply in &replies {
-                let mut conn = accept();
-                if !read_request(&mut *conn, reply) {
-                    all_expected = false;
-                    let _ = conn.write_all(bad_request);
-                } else if let Some(response) = &reply.response {
-                    let _ = conn.write_all(response);
-                }
-                if reply.keep_open {
-                    let mut buf = [0u8; 256];
-                    while conn.read(&mut buf).is_ok_and(|n| n > 0) {}
-                }
-            }
-            assert!(all_expected, "the mock server got an unexpected request");
+impl MockConnection {
+    fn conn(&mut self) -> &mut dyn Connection {
+        match self {
+            MockConnection::Plain(conn) => &mut **conn,
+            #[cfg(feature = "https")]
+            MockConnection::Tls(conn) => &mut **conn,
+        }
+    }
+}
+
+/// Reads until the client closes the connection.
+fn read_until_closed(conn: &mut dyn Connection) {
+    let mut buf = [0u8; 256];
+    while conn.read(&mut buf).is_ok_and(|n| n > 0) {}
+}
+
+/// Answers a connection with a reply. Returns whether the request was the expected one.
+fn serve(mut conn: MockConnection, reply: &MockReply) -> bool {
+    if reply.rejected {
+        // The handshake fails, as the client rejects the certificate
+        #[cfg(feature = "https")]
+        if let MockConnection::Tls(tls) = &mut conn {
+            while tls.conn.is_handshaking() && tls.conn.complete_io(&mut tls.sock).is_ok() {}
+        }
+        return true;
+    }
+
+    let bad_request = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+    let expected = read_request(conn.conn(), reply);
+    if !expected {
+        let _ = conn.conn().write_all(bad_request);
+    } else if let Some(response) = &reply.response {
+        let _ = conn.conn().write_all(response);
+    }
+    if reply.keep_open {
+        read_until_closed(conn.conn());
+    }
+    #[cfg(feature = "https")]
+    if let MockConnection::Tls(tls) = &mut conn {
+        if !reply.no_close_notify {
+            tls.conn.send_close_notify();
+            let _ = tls.conn.complete_io(&mut tls.sock);
+        }
+    }
+    expected
+}
+
+/// Accepts a connection before the time limit.
+fn accept_tcp(listener: &TcpListener) -> std::net::TcpStream {
+    let conn = until_deadline(|| listener.accept().ok().map(|(conn, _)| conn));
+    conn.set_nonblocking(false).unwrap();
+    conn.set_read_timeout(Some(TIME_LIMIT)).unwrap();
+    conn
+}
+
+/// Answers the connections of a listener with the replies, in a thread.
+fn spawn(replies: Vec<MockReply>, mut accept: Box<dyn FnMut() -> MockConnection + Send>) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut all_expected = true;
+        for reply in &replies {
+            all_expected &= serve(accept(), reply);
+        }
+        assert!(all_expected, "the mock server got an unexpected request");
+    })
+}
+
+/// The path of a file of the test data of TLS, which the QUIC tests share, see tests/testdata/tls/generate.sh.
+pub fn tls_file(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/testdata/tls").join(name)
+}
+
+/// The private key of server.key, a P-256 key in PKCS#8.
+#[cfg(feature = "https")]
+fn server_key() -> p256::ecdsa::SigningKey {
+    use rustls::pki_types::PrivateKeyDer;
+    use rustls::pki_types::pem::PemObject;
+    let key = PrivateKeyDer::from_pem_file(tls_file("server.key")).unwrap();
+    let der = key.secret_der();
+    // The ECPrivateKey in the PKCS#8 structure: version 1 and the private key of 32 bytes
+    let start = der.windows(5).position(|w| w == [0x02, 0x01, 0x01, 0x04, 0x20]).unwrap() + 5;
+    p256::ecdsa::SigningKey::from_slice(&der[start..start + 32]).unwrap()
+}
+
+/// The signing key of the mock server, ECDSA with P-256 and SHA-256.
+#[cfg(feature = "https")]
+#[derive(Debug)]
+struct EcdsaKey(p256::ecdsa::SigningKey);
+
+#[cfg(feature = "https")]
+impl rustls::sign::SigningKey for EcdsaKey {
+    fn choose_scheme(&self, offered: &[rustls::SignatureScheme]) -> Option<Box<dyn rustls::sign::Signer>> {
+        offered
+            .contains(&rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
+            .then(|| Box::new(EcdsaSigner(self.0.clone())) as Box<dyn rustls::sign::Signer>)
+    }
+
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        rustls::SignatureAlgorithm::ECDSA
+    }
+}
+
+#[cfg(feature = "https")]
+#[derive(Debug)]
+struct EcdsaSigner(p256::ecdsa::SigningKey);
+
+#[cfg(feature = "https")]
+impl rustls::sign::Signer for EcdsaSigner {
+    fn sign(&self, message: &[u8]) -> std::result::Result<Vec<u8>, rustls::Error> {
+        use p256::ecdsa::signature::Signer;
+        let signature: p256::ecdsa::Signature = self.0.sign(message);
+        Ok(signature.to_der().as_bytes().to_vec())
+    }
+
+    fn scheme(&self) -> rustls::SignatureScheme {
+        rustls::SignatureScheme::ECDSA_NISTP256_SHA256
+    }
+}
+
+/// The TLS configuration of the mock server, with a certificate of the test data and cipher suites.
+#[cfg(feature = "https")]
+fn server_config(cert_name: &str, suites: &[rustls::SupportedCipherSuite]) -> Arc<rustls::ServerConfig> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+    let chain = vec![CertificateDer::from_pem_file(tls_file(cert_name)).unwrap()];
+    let key = Arc::new(rustls::sign::CertifiedKey::new(chain, Arc::new(EcdsaKey(server_key()))));
+    let provider = rustls::crypto::CryptoProvider { cipher_suites: suites.to_vec(), ..crate::crypto::provider() };
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(SingleCert(key)));
+    Arc::new(config)
+}
+
+#[cfg(feature = "https")]
+#[derive(Debug)]
+struct SingleCert(Arc<rustls::sign::CertifiedKey>);
+
+#[cfg(feature = "https")]
+impl rustls::server::ResolvesServerCert for SingleCert {
+    fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
+impl MockServer {
+    /// Starts a mock server over TLS on a free port of the loopback interface, `https://localhost:<port>/api`, which
+    /// presents a certificate of the test data, server.pem (localhost and 127.0.0.1) or wrong_name.pem, with
+    /// server.key.
+    #[cfg(feature = "https")]
+    pub fn start_tls(replies: Vec<MockReply>, cert_name: &str) -> MockServer {
+        Self::start_tls_with(replies, cert_name, &crate::crypto::provider().cipher_suites)
+    }
+
+    /// Starts a mock server over TLS that accepts only some cipher suites, and thus versions of TLS.
+    #[cfg(feature = "https")]
+    pub fn start_tls_with(replies: Vec<MockReply>, cert_name: &str, suites: &[rustls::SupportedCipherSuite]) -> MockServer {
+        let config = server_config(cert_name, suites);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let accept = Box::new(move || {
+            let conn = rustls::ServerConnection::new(config.clone()).unwrap();
+            MockConnection::Tls(Box::new(rustls::StreamOwned::new(conn, accept_tcp(&listener))))
         });
-        MockServer { url, unix_path, thread }
+        let thread = spawn(replies, accept);
+        MockServer { url: format!("https://localhost:{port}/api"), port, thread }
+    }
+
+    /// Starts a mock server on a free port of the loopback interface, `http://127.0.0.1:<port>/api`.
+    pub fn start(replies: Vec<MockReply>) -> MockServer {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let accept = Box::new(move || MockConnection::Plain(Box::new(accept_tcp(&listener))));
+        let thread = spawn(replies, accept);
+        MockServer { url: format!("http://127.0.0.1:{port}/api"), port, thread }
     }
 
     /// Waits until the mock server has answered all the connections, and fails if it did not answer them all, or if a
     /// request was not the expected one.
     pub fn stop(self) {
         let result = self.thread.join();
-        if let Some(path) = &self.unix_path {
-            let _ = std::fs::remove_file(path);
-        }
         result.unwrap();
     }
 }

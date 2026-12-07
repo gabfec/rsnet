@@ -24,6 +24,8 @@ pub mod data_plane;
 pub mod error;
 pub mod ia;
 pub mod util;
+#[cfg(feature = "https")]
+pub mod crypto;
 #[cfg(feature = "quic")]
 pub mod quic;
 

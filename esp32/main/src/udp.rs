@@ -53,7 +53,11 @@ fn udp_example() -> Result<(), Failure> {
     // The topology comes from the endhost API if the csnet example menu enables it, or else from the topology file.
     // Only the function that is called refers to its API, so the firmware contains only one.
     #[cfg(feature = "endhost-api")]
-    let topology = Topology::from_endhost_api(&idf::endhost_api_url(), None);
+    let topology = Topology::from_endhost_api_with_ca(
+        &idf::endhost_api_url(),
+        None,
+        idf::endhost_api_ca_file().as_deref().map(std::path::Path::new),
+    );
     #[cfg(not(feature = "endhost-api"))]
     let topology = Topology::from_file(crate::TOPOLOGY_PATH);
     let topology = Arc::new(topology.map_err(failed("Topology init failed", false))?);

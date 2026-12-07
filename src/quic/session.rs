@@ -26,7 +26,7 @@ use quinn_proto::{ConnectError, ConnectionId, Side, TransportError, TransportErr
 use rustls::pki_types::ServerName;
 use rustls::quic::{KeyChange, Secrets, Suite, Version};
 
-use super::crypto::{TLS13_AES_128_GCM_SHA256, aes128gcm_tag};
+use crate::crypto::{TLS13_AES_128_GCM_SHA256, aes128gcm_tag};
 
 const RETRY_INTEGRITY_KEY_V1: [u8; 16] =
     [0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e];

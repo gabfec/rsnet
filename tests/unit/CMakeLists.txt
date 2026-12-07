@@ -70,7 +70,7 @@ set_source_files_properties(${NGTCP2_SOURCES} ${PICOTLS_SOURCES} PROPERTIES COMP
 set_source_files_properties(${picotls_src_SOURCE_DIR}/lib/mbedtls.c PROPERTIES
         COMPILE_DEFINITIONS MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS)
 target_compile_definitions(quic_unit_tests PRIVATE ${NGTCP2_DEFINITIONS}
-        QUIC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/quic/testdata"
+        QUIC_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../testdata/tls"
         TEST_FIXTURE_TOPOLOGY="${CMAKE_CURRENT_SOURCE_DIR}/quic/topology.json")
 # The shims are searched first, see lib/quic/CMakeLists.txt of csnet
 target_include_directories(quic_unit_tests BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/quic/compat

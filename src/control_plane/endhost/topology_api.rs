@@ -14,6 +14,7 @@
 
 //! The topology of the endhost API: the routers of the local AS, which the endhost API lists as its underlays.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use prost::Message;
@@ -66,9 +67,10 @@ fn topology_from_underlays(
     })
 }
 
-/// Creates the topology of a local AS (0 for the only one) with the endhost API at a URL.
-pub(crate) fn from_endhost_api(url: &[u8], ia: Ia) -> Result<Topology> {
-    let server = Server::new(url)?;
+/// Creates the topology of a local AS (0 for the only one) with the endhost API at a URL, whose https server is
+/// verified with the CA certificates of a file, or else of the system.
+pub(crate) fn from_endhost_api(url: &[u8], ia: Ia, ca_file: Option<&Path>) -> Result<Topology> {
+    let server = Server::new(url, ca_file)?;
 
     // 0 asks for all the local ASes
     let request = proto::ListUnderlaysRequest { isd_as: ia.0 };
@@ -76,12 +78,8 @@ pub(crate) fn from_endhost_api(url: &[u8], ia: Ia) -> Result<Topology> {
     let response = proto::ListUnderlaysResponse::decode(response.as_slice())
         .map_err(|_| Error::ControlServiceResponseInvalid)?;
 
-    // A Unix socket is neither IPv4 nor IPv6, its topology is IPv4 like csnet's
-    let server_family = match &server.addrs[0] {
-        Address::Tcp(addr) => AddrFamily::of(&addr.ip()),
-        #[cfg(all(unix, not(target_os = "espidf")))]
-        Address::Unix(_) => AddrFamily::Inet,
-    };
+    let Address::Tcp(addr) = &server.addrs[0];
+    let server_family = AddrFamily::of(&addr.ip());
     topology_from_underlays(&response, ia, server_family, server)
 }
 
@@ -90,18 +88,41 @@ impl Topology {
     /// of the local AS, which tells the topology the routers of the AS. The networks of the topology fetch the paths
     /// and the material to verify them from the endhost API.
     ///
-    /// `url` is the URL of the endhost API, `http://<host>[:<port>][/<prefix>]` or `unix:<path>` for a Unix socket.
-    /// The host is an IPv4 address, an IPv6 address in brackets, or a name. `ia` is the local AS, or `None` if the
-    /// endhost API serves only one AS.
+    /// `url` is the URL of the endhost API, `https://<host>[:<port>]` (port 443 by default) or `http://<host>[:<port>]`
+    /// (port 80 by default). The host is an IPv4 address, an IPv6 address in brackets, or a name. A path after the
+    /// port, for an endhost API behind a proxy, prefixes the calls. `ia` is the local AS, or `None` if the endhost API
+    /// serves only one AS.
     ///
-    /// Returns [`Error::NotSupported`] for an https URL, [`Error::AddrInvalid`] for another invalid URL,
-    /// [`Error::ControlServiceConnectFail`] if the name of the host has no address, cannot be looked up (for example
-    /// without a DNS server), or the endhost API cannot be reached, [`Error::TopologyInvalid`] if the endhost API does
-    /// not serve the AS, or serves several ASes and `ia` is `None`, or another error on failure.
+    /// Returns [`Error::AddrInvalid`] for an invalid URL, [`Error::ControlServiceConnectFail`] if the name of the host
+    /// has no address, cannot be looked up (for example without a DNS server), or the endhost API cannot be reached,
+    /// or if the TLS handshake with an https endhost API fails, for example as its certificate cannot be verified,
+    /// [`Error::FileNotFound`] if the CA certificates of the system cannot be read, [`Error::TopologyInvalid`] if the
+    /// endhost API does not serve the AS, or serves several ASes and `ia` is `None`, or another error on failure.
     ///
-    /// The library does not use TLS, so the endhost API must be reached over a trusted network or a Unix socket.
+    /// With an https URL, the library uses TLS 1.2 or 1.3, and verifies that the certificate of the endhost API is
+    /// valid for the host of the URL, its name or IP address, with the CA certificates of the system: the PEM file of
+    /// the environment variable `SSL_CERT_FILE` if it is set, or else the first bundle of the system that exists, such
+    /// as `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt` or `/etc/ssl/cert.pem`. On the
+    /// ESP32, which has no CA certificates for rustls, it returns [`Error::NotSupported`]: use
+    /// [`Topology::from_endhost_api_with_ca`]. The certificates have to be ECDSA certificates (P-256 or P-384), as the
+    /// library does not verify RSA signatures.
+    ///
+    /// An http URL does not authenticate the endhost API, which must then be reached over a trusted network, such as
+    /// the loopback interface of the host.
     pub fn from_endhost_api(url: &str, ia: Option<Ia>) -> Result<Topology> {
-        from_endhost_api(url.as_bytes(), ia.unwrap_or(Ia(0)))
+        from_endhost_api(url.as_bytes(), ia.unwrap_or(Ia(0)), None)
+    }
+
+    /// Creates a topology with the endhost API of the local AS, like [`Topology::from_endhost_api`], but verifies the
+    /// certificate of an https endhost API with the CA certificates of a PEM file instead of those of the system, for
+    /// example with the CA of a private PKI. The file, with one or more CA certificates, has the only trust anchors of
+    /// the TLS connections to the endhost API, or is `None` for the CA certificates of the system. It is read once, and
+    /// is not used for an http URL.
+    ///
+    /// Returns the errors of [`Topology::from_endhost_api`], and [`Error::FileNotFound`] if the file of an https URL
+    /// cannot be read, or [`Error::TlsSetupFail`] if it has no valid certificate.
+    pub fn from_endhost_api_with_ca(url: &str, ia: Option<Ia>, ca_file: Option<&Path>) -> Result<Topology> {
+        from_endhost_api(url.as_bytes(), ia.unwrap_or(Ia(0)), ca_file)
     }
 }
 
@@ -117,16 +138,38 @@ mod tests {
     }
 
     // Creates a topology from a mock server that answers with the underlays
-    fn create_topology(ia: Option<Ia>, two_local_ases: bool) -> Result<Topology> {
+    // Creates a topology from a mock server that answers with the underlays, over TLS with the test CA if it should
+    fn create_topology_tls(ia: Option<Ia>, two_local_ases: bool, tls: bool) -> Result<Topology> {
         let request = proto::ListUnderlaysRequest { isd_as: ia.unwrap_or(Ia(0)).0 }.encode_to_vec();
         let reply = MockReply {
             request: Some(request),
             ..MockReply::new(LIST_UNDERLAYS_PATH, Some(underlays_response(two_local_ases)))
         };
-        let mock = MockServer::start(vec![reply], false);
-        let result = Topology::from_endhost_api(&mock.url, ia);
+        #[cfg(feature = "https")]
+        let mock = if tls { MockServer::start_tls(vec![reply], "server.pem") } else { MockServer::start(vec![reply]) };
+        #[cfg(not(feature = "https"))]
+        let mock = MockServer::start(vec![reply]);
+        let result = if tls {
+            let ca_file = crate::control_plane::endhost::mock_server::tls_file("ca.pem");
+            Topology::from_endhost_api_with_ca(&mock.url, ia, Some(&ca_file))
+        } else {
+            Topology::from_endhost_api(&mock.url, ia)
+        };
         mock.stop();
         result
+    }
+
+    fn create_topology(ia: Option<Ia>, two_local_ases: bool) -> Result<Topology> {
+        create_topology_tls(ia, two_local_ases, false)
+    }
+
+    // The endhost API over https, with the CA of its certificate
+    #[cfg(feature = "https")]
+    #[test]
+    fn topology_over_https() {
+        let topology = create_topology_tls(None, false, true).unwrap();
+        assert_eq!(topology.local_ia(), ia("1-ff00:0:111"));
+        assert_eq!(topology.next_underlay_hop(2).unwrap(), "192.0.2.1:30042".parse().unwrap());
     }
 
     #[test]

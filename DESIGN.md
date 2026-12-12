@@ -140,3 +140,16 @@ src/crypto.rs, control_plane/endhost_api/tls.rs      https URLs of the endhost A
                                                      and 1.3 with rustls and the RustCrypto provider (ECDSA, RSA),
                                                      trusting a CA file, SSL_CERT_FILE or the system bundle
 ```
+
+## Sync with csnet 5687d50
+
+rsnet follows csnet main at 5687d50, except 2322b41 (picotls pinned to its merge of the AEAD fix, without the patch),
+which is not ported yet, as it needs a download: `tests/unit/CMakeLists.txt` still pins picotls with the patch of
+`tests/unit/quic/patches`. The endhost API
+(`src/control_plane/endhost_api/`) calls http and https URLs (TLS with mbedTLS in csnet, rustls here); `unix:` URLs
+are gone. Its sockets block, with timeouts of 10 s for the connection and for each send and receive
+(`SO_RCVTIMEO`/`SO_SNDTIMEO` in csnet). `connectrpc.rs` parses what it has received of a response again after each
+receive, as leniently as csnet's `parse_response()` (`parse_responses_like_csnet` pins what it accepts). Over TLS, a
+body that ends with the connection needs close_notify, which rustls reports as an `UnexpectedEof` otherwise. The TLS
+test data of the endhost API and the QUIC tests is shared in `tests/testdata/tls`, as csnet's `tests/unit/testdata/tls`,
+with the rsnet-only RSA certificates (`generate.sh rsa`); the rsnet-only tests of the cipher suites and of RSA stay.

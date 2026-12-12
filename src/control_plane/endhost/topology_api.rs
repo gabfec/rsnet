@@ -34,6 +34,20 @@ fn border_router_from_proto(router: &proto::Router) -> Result<BorderRouter> {
     Ok(BorderRouter { ifids: router.interfaces.iter().map(|&i| u64::from(i)).collect(), addr })
 }
 
+/// Finds the local AS from the routers: the AS if it is not 0, or else the only AS of the routers. Older endhost API
+/// servers send no local ASes.
+fn find_ia_of_routers(udp: &proto::UdpUnderlay, ia: Ia) -> Option<Ia> {
+    let mut found = 0;
+    for router in &udp.routers {
+        if if ia.0 != 0 { router.isd_as == ia.0 } else { found == 0 || router.isd_as == found } {
+            found = router.isd_as;
+        } else if ia.0 == 0 {
+            return None;
+        }
+    }
+    (found != 0).then_some(Ia(found))
+}
+
 /// The topology of a local AS, or of the only local AS if `ia` is 0, from the underlays of the endhost API.
 fn topology_from_underlays(
     response: &proto::ListUnderlaysResponse, ia: Ia, server_family: AddrFamily, server: Server,
@@ -45,6 +59,9 @@ fn topology_from_underlays(
         if if ia.0 == 0 { udp.local_ases.len() == 1 } else { local_as.isd_as == ia.0 } {
             local_ia = Some(Ia(local_as.isd_as));
         }
+    }
+    if udp.local_ases.is_empty() {
+        local_ia = find_ia_of_routers(udp, ia);
     }
     let ia = local_ia.ok_or(Error::TopologyInvalid)?;
 
@@ -137,13 +154,12 @@ mod tests {
         Ia::parse(s).unwrap()
     }
 
-    // Creates a topology from a mock server that answers with the underlays
     // Creates a topology from a mock server that answers with the underlays, over TLS with the test CA if it should
-    fn create_topology_tls(ia: Option<Ia>, two_local_ases: bool, tls: bool) -> Result<Topology> {
+    fn create_topology_tls(ia: Option<Ia>, n_local_ases: usize, tls: bool) -> Result<Topology> {
         let request = proto::ListUnderlaysRequest { isd_as: ia.unwrap_or(Ia(0)).0 }.encode_to_vec();
         let reply = MockReply {
             request: Some(request),
-            ..MockReply::new(LIST_UNDERLAYS_PATH, Some(underlays_response(two_local_ases)))
+            ..MockReply::new(LIST_UNDERLAYS_PATH, Some(underlays_response(n_local_ases)))
         };
         #[cfg(feature = "https")]
         let mock = if tls { MockServer::start_tls(vec![reply], "server.pem") } else { MockServer::start(vec![reply]) };
@@ -159,22 +175,22 @@ mod tests {
         result
     }
 
-    fn create_topology(ia: Option<Ia>, two_local_ases: bool) -> Result<Topology> {
-        create_topology_tls(ia, two_local_ases, false)
+    fn create_topology(ia: Option<Ia>, n_local_ases: usize) -> Result<Topology> {
+        create_topology_tls(ia, n_local_ases, false)
     }
 
     // The endhost API over https, with the CA of its certificate
     #[cfg(feature = "https")]
     #[test]
     fn topology_over_https() {
-        let topology = create_topology_tls(None, false, true).unwrap();
+        let topology = create_topology_tls(None, 1, true).unwrap();
         assert_eq!(topology.local_ia(), ia("1-ff00:0:111"));
         assert_eq!(topology.next_underlay_hop(2).unwrap(), "192.0.2.1:30042".parse().unwrap());
     }
 
     #[test]
     fn topology_of_the_only_local_as() {
-        let topology = create_topology(None, false).unwrap();
+        let topology = create_topology(None, 1).unwrap();
 
         assert_eq!(topology.local_ia(), ia("1-ff00:0:111"));
         assert_eq!(topology.local_addr_family, AddrFamily::Inet);
@@ -185,7 +201,7 @@ mod tests {
 
     #[test]
     fn topology_of_one_of_several_local_ases() {
-        let topology = create_topology(Some(ia("1-ff00:0:112")), true).unwrap();
+        let topology = create_topology(Some(ia("1-ff00:0:112")), 2).unwrap();
 
         assert_eq!(topology.local_ia(), ia("1-ff00:0:112"));
         assert_eq!(topology.local_addr_family, AddrFamily::Inet6);
@@ -193,7 +209,19 @@ mod tests {
 
     #[test]
     fn topology_needs_a_local_as() {
-        assert_eq!(create_topology(None, true).unwrap_err(), Error::TopologyInvalid);
-        assert_eq!(create_topology(Some(ia("1-ff00:0:113")), false).unwrap_err(), Error::TopologyInvalid);
+        assert_eq!(create_topology(None, 2).unwrap_err(), Error::TopologyInvalid);
+        assert_eq!(create_topology(Some(ia("1-ff00:0:113")), 1).unwrap_err(), Error::TopologyInvalid);
+    }
+
+    // Older endhost API servers send no local ASes: the AS of the routers is the local AS
+    #[test]
+    fn topology_without_local_ases() {
+        let topology = create_topology(Some(ia("1-ff00:0:111")), 0).unwrap();
+        assert_eq!(topology.local_ia(), ia("1-ff00:0:111"));
+        assert_eq!(topology.next_underlay_hop(2).unwrap(), "192.0.2.1:30042".parse().unwrap());
+
+        // The routers are of two ASes, so no AS is the only one
+        assert_eq!(create_topology(None, 0).unwrap_err(), Error::TopologyInvalid);
+        assert_eq!(create_topology(Some(ia("1-ff00:0:113")), 0).unwrap_err(), Error::TopologyInvalid);
     }
 }

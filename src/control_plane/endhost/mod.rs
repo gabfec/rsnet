@@ -138,7 +138,7 @@ mod tests {
         // The topology asks for the underlays of all the local ASes
         let request = proto::ListUnderlaysRequest::default().encode_to_vec();
         let underlays =
-            MockReply { request: Some(request), ..MockReply::new(LIST_UNDERLAYS_PATH, Some(underlays_response(false))) };
+            MockReply { request: Some(request), ..MockReply::new(LIST_UNDERLAYS_PATH, Some(underlays_response(1))) };
         let mut all_replies = vec![underlays];
         all_replies.extend(replies);
         #[cfg(feature = "https")]

@@ -381,8 +381,9 @@ pub fn ok_response(body: &[u8]) -> Vec<u8> {
     response
 }
 
-/// The HTTP response of ListUnderlays with the routers of 1-ff00:0:111, and of 1-ff00:0:112 if it is a local AS too.
-pub fn underlays_response(two_local_ases: bool) -> Vec<u8> {
+/// The HTTP response of ListUnderlays with the routers of 1-ff00:0:111 and 1-ff00:0:112, of which the first
+/// `n_local_ases` are local ASes.
+pub fn underlays_response(n_local_ases: usize) -> Vec<u8> {
     let ia_111 = Ia::parse("1-ff00:0:111").unwrap().0;
     let ia_112 = Ia::parse("1-ff00:0:112").unwrap().0;
     let router = proto::Router {
@@ -400,7 +401,7 @@ pub fn underlays_response(two_local_ases: bool) -> Vec<u8> {
     let local_ases = [proto::LocalAs { isd_as: ia_111, mtu: 1472 }, proto::LocalAs { isd_as: ia_112, mtu: 1472 }];
     let udp = proto::UdpUnderlay {
         routers: vec![router, other_router],
-        local_ases: local_ases[..if two_local_ases { 2 } else { 1 }].to_vec(),
+        local_ases: local_ases[..n_local_ases].to_vec(),
     };
     let response = proto::ListUnderlaysResponse { udp: Some(udp), snap: None };
     ok_response(&response.encode_to_vec())

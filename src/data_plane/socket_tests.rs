@@ -481,7 +481,7 @@ fn record_errors(sock: &mut Socket) -> ErrorRecord {
     record
 }
 
-// The automated version of the scmp_error and scmp_error_generator examples.
+// The automated version of the scmp_error example.
 #[test]
 fn test_socket_scmp_error_calls_the_callback() {
     let f = Fixture::new();

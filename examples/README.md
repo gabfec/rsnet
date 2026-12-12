@@ -36,8 +36,9 @@ The following examples are available:
   and a running `scripts/run-quic-server.sh`. The client itself is in `simple_quic_client/client.rs`, which the ESP32
   firmware runs too (see [esp32/README.md](../esp32/README.md)).
 
-- `scmp_error`: Shows how to catch and decode SCMP errors when sending packets. Requires a running
-  `scmp_error_generator` example.
+- `scmp_error`: Shows how to catch and decode SCMP errors when sending packets. Run
+  `cargo run --example scmp_error -- --server` in one terminal, which answers every packet with an SCMP error, and
+  then `cargo run --example scmp_error` in another.
 
 - `policy`: Shows how to use a custom path policy. Requires a running `scripts/run-testserver.sh`.
 

@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Catches and decodes the SCMP errors that a socket receives: sends a packet to the `scmp_error_generator` example,
-//! which answers with an SCMP error.
+//! Catches and decodes the SCMP errors that a socket receives: sends a packet to a server, which answers with an SCMP
+//! error. With `--server`, it is that server, and answers every packet with an SCMP error.
 //!
-//! Run `cargo run --example scmp_error_generator` first, then `cargo run --example scmp_error`. Needs a running local
-//! SCION network, see `examples/README.md`.
+//! Run `cargo run --example scmp_error -- --server` in one terminal, then `cargo run --example scmp_error` in another.
+//! Needs a running local SCION network, see `examples/README.md`.
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -24,9 +24,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use scion::api::{Error, Network, ScmpError, ScmpErrorInfo, Socket, Topology};
+use scion::api::{Error, Ia, Network, ScmpError, ScmpErrorInfo, ScmpType, Socket, Topology};
 
-const DST_ADDR: &str = "127.0.0.100:31002";
+/// The address of the server, in the local AS.
+const SERVER_ADDR: &str = "127.0.0.100:31002";
+/// The code "port unreachable" of the SCMP type "destination unreachable".
+const PORT_UNREACHABLE: u8 = 4;
 
 /// The topology of the local AS: `topology/topology.json`, or the default topology of the repository if there is none.
 fn topology_path() -> &'static str {
@@ -66,17 +69,9 @@ fn print_scmp_error(error: &ScmpError<'_>) {
     println!("  Quoted packet: {} bytes", error.packet.len());
 }
 
-fn run() -> Result<(), String> {
-    println!("\nHello SCION on Linux\n");
-
-    let topology = Topology::from_file(topology_path()).map_err(failed("Topology init"))?;
-    // The generator runs in the local AS
-    let dst_ia = topology.local_ia();
-    let network = Network::from(topology);
-
-    let dst_addr: SocketAddr = DST_ADDR.parse().unwrap();
-
-    let mut socket = Socket::new(&network).map_err(failed("Socket setup"))?;
+/// The client: sends a packet to the server, which answers with an SCMP error instead of a packet.
+fn catch_scmp_error(network: &Network, server_addr: SocketAddr, server_ia: Ia) -> Result<(), String> {
+    let mut socket = Socket::new(network).map_err(failed("Socket setup"))?;
 
     // The handler is called while the socket receives, for every SCMP error
     let received_scmp = Arc::new(AtomicBool::new(false));
@@ -87,14 +82,13 @@ fn run() -> Result<(), String> {
     });
 
     socket.set_read_timeout(Some(Duration::from_secs(3))).map_err(failed("Setting the read timeout"))?;
-    socket.connect(dst_addr, dst_ia).map_err(failed("Socket connect"))?;
+    socket.connect(server_addr, server_ia).map_err(failed("Socket connect"))?;
 
-    // ### Send and Receive ###
     let tx = "Hello, Scion! (from Linux)";
     let sent = socket.send(tx.as_bytes()).map_err(failed("Send"))?;
     println!("[Sent {sent} bytes]: \"{tx}\"");
 
-    // The answer is an SCMP error, which is not returned: the receive times out
+    // No packet arrives, but the receive hands the SCMP error to the handler, and times out
     let mut rx = [0u8; 200];
     match socket.recv(&mut rx) {
         Err(Error::WouldBlock) => {}
@@ -110,8 +104,66 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// The server: answers every packet with an SCMP error, from the host the packet was sent to.
+fn reply_with_scmp_errors(network: &Network, server_addr: SocketAddr) -> Result<(), String> {
+    // The UDP socket receives the packets, and the SCMP socket answers them
+    let mut udp_socket = Socket::new(network).map_err(failed("Socket setup"))?;
+    udp_socket.bind(server_addr).map_err(failed("Socket bind"))?;
+
+    // SCMP has no ports, so the SCMP socket takes any free port of the server's host
+    let mut scmp_socket = Socket::new_scmp(network).map_err(failed("SCMP socket setup"))?;
+    let mut scmp_addr = server_addr;
+    scmp_addr.set_port(0);
+    scmp_socket.bind(scmp_addr).map_err(failed("SCMP socket bind"))?;
+
+    // Destination unreachable with the code port unreachable, without a quoted packet. The checksum is not set.
+    let error = ScmpError {
+        kind: ScmpType::DESTINATION_UNREACHABLE,
+        code: PORT_UNREACHABLE,
+        info: ScmpErrorInfo::None,
+        packet: &[],
+    };
+    let mut scmp_data = vec![0u8; error.len()];
+    error.serialize(&mut scmp_data).map_err(failed("Serializing the SCMP error"))?;
+
+    loop {
+        let mut rx = [0u8; 200];
+        let mut received = udp_socket.recv_from(&mut rx).map_err(failed("Receive"))?;
+
+        // The SCMP error goes back over the path of the packet
+        received.path.reverse().map_err(failed("Reversing the path"))?;
+        scmp_socket.send_to_via(&scmp_data, received.addr, received.ia, &received.path).map_err(failed("Send"))?;
+
+        println!("Replied with SCMP error");
+    }
+}
+
+/// Run with `--server` to answer packets with SCMP errors, then without it in another terminal to catch one.
+fn run(server: bool) -> Result<(), String> {
+    println!("\nHello SCION on Linux\n");
+
+    let topology = Topology::from_file(topology_path()).map_err(failed("Topology init"))?;
+    // The server runs in the local AS
+    let server_ia = topology.local_ia();
+    let network = Network::from(topology);
+    let server_addr: SocketAddr = SERVER_ADDR.parse().unwrap();
+
+    if server {
+        reply_with_scmp_errors(&network, server_addr)
+    } else {
+        catch_scmp_error(&network, server_addr, server_ia)
+    }
+}
+
 fn main() -> ExitCode {
-    match run() {
+    let args: Vec<String> = std::env::args().collect();
+    let server = args.len() == 2 && args[1] == "--server";
+    if args.len() > 2 || (args.len() == 2 && !server) {
+        println!("Usage: {} [--server]", args[0]);
+        return ExitCode::FAILURE;
+    }
+
+    match run(server) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             println!("ERROR: {message}");

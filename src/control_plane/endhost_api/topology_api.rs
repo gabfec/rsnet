@@ -146,7 +146,7 @@ impl Topology {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control_plane::endhost::mock_server::{MockReply, MockServer, underlays_response};
+    use crate::control_plane::endhost_api::mock_server::{MockReply, MockServer, underlays_response};
 
     const LIST_UNDERLAYS_PATH: &str = "/api/scion.endhost.v1.UnderlayService/ListUnderlays";
 
@@ -166,7 +166,7 @@ mod tests {
         #[cfg(not(feature = "https"))]
         let mock = MockServer::start(vec![reply]);
         let result = if tls {
-            let ca_file = crate::control_plane::endhost::mock_server::tls_file("ca.pem");
+            let ca_file = crate::control_plane::endhost_api::mock_server::tls_file("ca.pem");
             Topology::from_endhost_api_with_ca(&mock.url, ia, Some(&ca_file))
         } else {
             Topology::from_endhost_api(&mock.url, ia)

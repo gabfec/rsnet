@@ -538,7 +538,7 @@ mod tests {
     use std::net::{Ipv4Addr, TcpListener};
 
     use super::*;
-    use crate::control_plane::endhost::mock_server::{MockReply, MockServer};
+    use crate::control_plane::endhost_api::mock_server::{MockReply, MockServer};
 
     const PROCEDURE: &str = "/scion.endhost.v1.UnderlayService/ListUnderlays";
 

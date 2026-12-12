@@ -22,7 +22,7 @@ pub mod network;
 pub mod path_metadata;
 pub mod topology;
 pub mod control_service;
-pub mod endhost;
+pub mod endhost_api;
 pub mod graph;
 pub mod network_trcs;
 pub mod path_fetch;

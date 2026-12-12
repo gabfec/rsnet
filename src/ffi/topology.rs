@@ -18,7 +18,7 @@ use std::ffi::{CStr, c_char, c_int};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
 
-use crate::control_plane::endhost;
+use crate::control_plane::endhost_api;
 use crate::control_plane::topology::Topology;
 use crate::error::{Error, to_code};
 use crate::ia::Ia;
@@ -90,7 +90,7 @@ pub unsafe extern "C" fn scion_topology_from_endhost_api_with_ca(
     // SAFETY: ca_file is NULL or a valid C string according to the contract.
     let ca_file = (!ca_file.is_null()).then(|| unsafe { CStr::from_ptr(ca_file) });
     let ca_file = ca_file.map(|file| std::path::Path::new(std::ffi::OsStr::from_bytes(file.to_bytes())));
-    match endhost::from_endhost_api(url.to_bytes(), Ia(ia), ca_file) {
+    match endhost_api::from_endhost_api(url.to_bytes(), Ia(ia), ca_file) {
         Ok(topo) => {
             // SAFETY: topology is writable according to the contract.
             unsafe { *topology = Arc::into_raw(Arc::new(topo)) as *mut Topology };

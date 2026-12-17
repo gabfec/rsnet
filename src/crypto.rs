@@ -25,6 +25,7 @@ use std::sync::Arc;
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::Aes128Gcm;
 use chacha20poly1305::ChaCha20Poly1305;
+#[cfg(not(target_os = "espidf"))]
 use p256::ecdsa::signature::hazmat::PrehashVerifier;
 use rustls::crypto::cipher::{
     AeadKey, InboundOpaqueMessage, InboundPlainMessage, Iv, KeyBlockShape, MessageDecrypter, MessageEncrypter, Nonce,
@@ -678,6 +679,13 @@ impl SignatureVerificationAlgorithm for EcdsaVerify {
         } else {
             sha2::Sha384::digest(message).to_vec()
         };
+        #[cfg(target_os = "espidf")]
+        let valid = {
+            let bits = if self.curve == alg_id::ECDSA_P256 { 256 } else { 384 };
+            crate::util::idf_crypto::is_point(bits, public_key)
+                && crate::util::idf_crypto::ecdsa_verify(bits, public_key, &hash, signature)
+        };
+        #[cfg(not(target_os = "espidf"))]
         let valid = if self.curve == alg_id::ECDSA_P256 {
             let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(public_key).map_err(|_| InvalidSignature)?;
             let sig = p256::ecdsa::Signature::from_der(signature).map_err(|_| InvalidSignature)?;

@@ -19,11 +19,9 @@ bytes = "1"
 http = "1"
 h2 = "0.4"
 tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
-# The control-plane PKI: hashes and ECDSA verification of certificates, TRCs and path segments
+# The control-plane PKI: hashes and ECDSA verification of certificates, TRCs and path segments (ECDSA see below)
 sha2 = { version = "0.10", default-features = false }
-p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
-p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
-p521 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+p256 = { version = "0.13", default-features = false }
 
 # TLS (features `https` and `quic`): rustls, with a crypto provider of RustCrypto crates (ring and aws-lc-rs do not
 # build for the ESP32). The QUIC library (feature `quic`) also uses quinn-proto.
@@ -37,6 +35,13 @@ hmac = { version = "0.12", optional = true }
 rand_core = { version = "0.6", features = ["getrandom"], optional = true }
 # RSA signatures of server certificates and of TLS handshakes (feature `https`)
 rsa = { version = "0.9", default-features = false, features = ["std", "sha2"], optional = true }
+
+# ECDSA signatures of certificates (of the control plane and of TLS). On the ESP32 the mbedTLS of ESP-IDF verifies
+# them (src/util/idf_crypto.rs, esp32/components/scion_crypto), which its Wi-Fi links anyway.
+[target.'cfg(not(target_os = "espidf"))'.dependencies]
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+p521 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 
 [features]
 # https URLs of the endhost API, as csnet supports them

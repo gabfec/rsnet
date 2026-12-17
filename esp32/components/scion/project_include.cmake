@@ -67,8 +67,9 @@ function(scion_rust_library target)
     )
     add_custom_target(${target}_cargo DEPENDS ${lib})
 
-    # REQUIRES makes the linker look for the C library, lwIP, the threads and the other components after the Rust
-    # library, which uses them
-    add_prebuilt_library(${target} ${lib} REQUIRES esp_libc lwip pthread vfs esp_hw_support ${arg_REQUIRES})
+    # REQUIRES makes the linker look for the C library, lwIP, the threads, the ECDSA of mbedTLS (scion_crypto) and the
+    # other components after the Rust library, which uses them
+    add_prebuilt_library(${target} ${lib} REQUIRES esp_libc lwip pthread vfs esp_hw_support scion_crypto
+            ${arg_REQUIRES})
     add_dependencies(${target} ${target}_cargo)
 endfunction()

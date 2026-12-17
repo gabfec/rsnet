@@ -15,5 +15,7 @@
 //! Small helpers.
 
 pub mod endian;
+#[cfg(target_os = "espidf")]
+pub mod idf_crypto;
 pub mod sockaddr;
 pub mod sys;

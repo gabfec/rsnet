@@ -118,9 +118,15 @@ impl HashAlg {
 /// The public key of a certificate. Only ECDSA keys are used by the control plane.
 #[derive(Clone)]
 enum PublicKey {
+    #[cfg(not(target_os = "espidf"))]
     P256(p256::ecdsa::VerifyingKey),
+    #[cfg(not(target_os = "espidf"))]
     P384(p384::ecdsa::VerifyingKey),
+    #[cfg(not(target_os = "espidf"))]
     P521(p521::ecdsa::VerifyingKey),
+    /// On the ESP32 the uncompressed point of a key of the NIST curve of `bits` bits, verified with mbedTLS
+    #[cfg(target_os = "espidf")]
+    Ec { bits: usize, point: Vec<u8> },
     /// A key of another kind, which cannot verify the signatures of the control plane.
     Other,
 }
@@ -128,9 +134,18 @@ enum PublicKey {
 impl std::fmt::Debug for PublicKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            #[cfg(not(target_os = "espidf"))]
             PublicKey::P256(_) => "P256",
+            #[cfg(not(target_os = "espidf"))]
             PublicKey::P384(_) => "P384",
+            #[cfg(not(target_os = "espidf"))]
             PublicKey::P521(_) => "P521",
+            #[cfg(target_os = "espidf")]
+            PublicKey::Ec { bits: 256, .. } => "P256",
+            #[cfg(target_os = "espidf")]
+            PublicKey::Ec { bits: 384, .. } => "P384",
+            #[cfg(target_os = "espidf")]
+            PublicKey::Ec { .. } => "P521",
             PublicKey::Other => "Other",
         })
     }
@@ -149,6 +164,12 @@ impl PublicKey {
             return Ok(PublicKey::Other);
         }
         let curve = Reader::new(params.ok_or(DerError)?).oid()?;
+        PublicKey::from_point(curve, point)
+    }
+
+    /// The key of an elliptic curve (by its OID) from its point.
+    #[cfg(not(target_os = "espidf"))]
+    fn from_point(curve: &[u8], point: &[u8]) -> DerResult<PublicKey> {
         let key = match curve {
             OID_P256 => p256::ecdsa::VerifyingKey::from_sec1_bytes(point).map(PublicKey::P256),
             OID_P384 => p384::ecdsa::VerifyingKey::from_sec1_bytes(point).map(PublicKey::P384),
@@ -158,7 +179,32 @@ impl PublicKey {
         key.map_err(|_| DerError)
     }
 
+    /// The key of an elliptic curve (by its OID) from its point, which mbedTLS checks when it verifies.
+    #[cfg(target_os = "espidf")]
+    fn from_point(curve: &[u8], point: &[u8]) -> DerResult<PublicKey> {
+        let bits = match curve {
+            OID_P256 => 256,
+            OID_P384 => 384,
+            OID_P521 => 521,
+            _ => return Err(DerError),
+        };
+        if !crate::util::idf_crypto::is_point(bits, point) {
+            return Err(DerError);
+        }
+        Ok(PublicKey::Ec { bits, point: point.to_vec() })
+    }
+
     /// Verifies a DER encoded ECDSA signature of a hash.
+    #[cfg(target_os = "espidf")]
+    fn verify_prehash(&self, hash: &[u8], signature: &[u8]) -> bool {
+        match self {
+            PublicKey::Ec { bits, point } => crate::util::idf_crypto::ecdsa_verify(*bits, point, hash, signature),
+            PublicKey::Other => false,
+        }
+    }
+
+    /// Verifies a DER encoded ECDSA signature of a hash.
+    #[cfg(not(target_os = "espidf"))]
     fn verify_prehash(&self, hash: &[u8], signature: &[u8]) -> bool {
         use p256::ecdsa::signature::hazmat::PrehashVerifier;
         match self {

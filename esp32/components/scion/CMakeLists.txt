@@ -5,7 +5,7 @@ set(SCION_ROOT ${CMAKE_CURRENT_LIST_DIR}/../../..)
 
 # The library has no C sources, the component provides the public headers and links the Rust library
 idf_component_register(INCLUDE_DIRS "${SCION_ROOT}/include"
-        REQUIRES esp_libc lwip pthread vfs esp_hw_support)
+        REQUIRES esp_libc lwip pthread vfs esp_hw_support scion_crypto)
 
 # The early expansion of the build system, which only collects the requirements, cannot run the commands below
 if (NOT CMAKE_BUILD_EARLY_EXPANSION)

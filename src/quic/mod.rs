@@ -40,7 +40,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
 
 use crate::control_plane::network::Network;
-use crate::control_plane::pki::cert::pem_decode;
+use crate::control_plane::pki::cert::{Cert, pem_decode};
 use crate::control_plane::policy::PathPolicy;
 use crate::data_plane::socket::{Dest, Proto, SOCK_DGRAM, Socket};
 use crate::error::{Error, Result};
@@ -103,7 +103,31 @@ impl ServerCertVerifier for NoVerifier {
 #[derive(Debug)]
 struct CaVerifier {
     inner: Arc<WebPkiServerVerifier>,
+    /// The CA certificates (DER)
+    roots: Vec<CertificateDer<'static>>,
     check_name: bool,
+}
+
+impl CaVerifier {
+    /// A server certificate that is one of the CA certificates (a self-signed certificate) is trusted as it is, as
+    /// mbedTLS does: only its validity and name are checked. webpki rejects it when it is a CA (`CaUsedAsEndEntity`).
+    fn verify_trusted(
+        &self, end_entity: &CertificateDer<'_>, server_name: &ServerName<'_>, now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let cert = Cert::parse(end_entity).map_err(|_| rustls::CertificateError::BadEncoding)?;
+        let now = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+        if now < cert.not_before {
+            return Err(rustls::CertificateError::NotValidYet.into());
+        }
+        if now > cert.not_after {
+            return Err(rustls::CertificateError::Expired.into());
+        }
+        if self.check_name {
+            let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
+            rustls::client::verify_server_name(&parsed, server_name)?;
+        }
+        Ok(ServerCertVerified::assertion())
+    }
 }
 
 impl ServerCertVerifier for CaVerifier {
@@ -111,6 +135,9 @@ impl ServerCertVerifier for CaVerifier {
         &self, end_entity: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>], server_name: &ServerName<'_>,
         ocsp: &[u8], now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        if self.roots.iter().any(|root| root.as_ref() == end_entity.as_ref()) {
+            return self.verify_trusted(end_entity, server_name, now);
+        }
         match self.inner.verify_server_cert(end_entity, intermediates, server_name, ocsp, now) {
             Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::NotValidForName | rustls::CertificateError::NotValidForNameContext { .. },
@@ -137,32 +164,37 @@ impl ServerCertVerifier for CaVerifier {
 }
 
 // Reads the certificates of a PEM file. Fails if there is none or one cannot be parsed.
-fn ca_roots(pem: &[u8]) -> Option<RootCertStore> {
+fn ca_certs(pem: &[u8]) -> Option<Vec<CertificateDer<'static>>> {
     const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     const END: &str = "-----END CERTIFICATE-----";
     let text = std::str::from_utf8(pem).ok()?;
-    let mut roots = RootCertStore::empty();
+    let mut certs = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find(BEGIN) {
         let end = start + rest[start..].find(END)? + END.len();
-        let der = pem_decode(rest[start..end].as_bytes(), BEGIN, END)?;
-        roots.add(CertificateDer::from(der)).ok()?;
+        certs.push(CertificateDer::from(pem_decode(rest[start..end].as_bytes(), BEGIN, END)?));
         rest = &rest[end..];
     }
-    (!roots.is_empty()).then_some(roots)
+    (!certs.is_empty()).then_some(certs)
+}
+
+fn ca_verifier(pem: &[u8], check_name: bool, provider: Arc<rustls::crypto::CryptoProvider>) -> Result<CaVerifier> {
+    let certs = ca_certs(pem).ok_or(Error::TlsSetupFail)?;
+    let mut roots = RootCertStore::empty();
+    for cert in &certs {
+        roots.add(cert.clone()).map_err(|_| Error::TlsSetupFail)?;
+    }
+    let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+        .build()
+        .map_err(|_| Error::TlsSetupFail)?;
+    Ok(CaVerifier { inner, roots: certs, check_name })
 }
 
 fn tls_config(config: &Config<'_>) -> Result<rustls::ClientConfig> {
     let provider = Arc::new(crypto::provider());
     let verifier: Arc<dyn ServerCertVerifier> = match config.ca_pem {
         None => Arc::new(NoVerifier),
-        Some(pem) => {
-            let roots = ca_roots(pem).ok_or(Error::TlsSetupFail)?;
-            let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-                .build()
-                .map_err(|_| Error::TlsSetupFail)?;
-            Arc::new(CaVerifier { inner, check_name: config.server_name.is_some() })
-        }
+        Some(pem) => Arc::new(ca_verifier(pem, config.server_name.is_some(), provider.clone())?),
     };
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -520,5 +552,50 @@ impl Connection {
                 self.tx.clear();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn testdata(name: &str) -> Vec<u8> {
+        std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testdata/tls").join(name)).unwrap()
+    }
+
+    fn verify(ca: &str, cert: &str, name: &str, check_name: bool, now: UnixTime)
+              -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let verifier = ca_verifier(&testdata(ca), check_name, Arc::new(crypto::provider())).unwrap();
+        let cert = ca_certs(&testdata(cert)).unwrap().remove(0);
+        verifier.verify_server_cert(&cert, &[], &ServerName::try_from(name.to_owned()).unwrap(), &[], now)
+    }
+
+    #[test]
+    fn a_trusted_self_signed_ca_is_accepted_as_the_server_certificate() {
+        let now = UnixTime::now();
+        assert!(verify("self_signed_ca.pem", "self_signed_ca.pem", "quic.test", true, now).is_ok());
+        // the name is still checked
+        assert!(matches!(
+            verify("self_signed_ca.pem", "self_signed_ca.pem", "other.test", true, now),
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName | rustls::CertificateError::NotValidForNameContext { .. }
+            ))
+        ));
+        assert!(verify("self_signed_ca.pem", "self_signed_ca.pem", "other.test", false, now).is_ok());
+        // and so is the time
+        let later = UnixTime::since_unix_epoch(Duration::from_secs(200 * 365 * 24 * 3600));
+        assert!(matches!(
+            verify("self_signed_ca.pem", "self_signed_ca.pem", "quic.test", true, later),
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Expired))
+        ));
+        // a CA that is not trusted is still rejected
+        assert!(verify("ca.pem", "self_signed_ca.pem", "quic.test", true, now).is_err());
+    }
+
+    #[test]
+    fn a_server_certificate_is_verified_through_its_ca() {
+        let now = UnixTime::now();
+        assert!(verify("ca.pem", "server.pem", "quic.test", true, now).is_ok());
+        assert!(verify("other_ca.pem", "server.pem", "quic.test", true, now).is_err());
     }
 }

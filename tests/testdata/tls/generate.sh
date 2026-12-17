@@ -21,10 +21,15 @@
 #   ecdsa_rsa_ca.pem    server certificate CN=localhost, SAN DNS:localhost and IP:127.0.0.1, with the EC key of
 #                       server.key, signed by rsa_ca.pem
 #
+# and a self-signed server certificate, which "./generate.sh [output directory] self-signed" generates alone, with the
+# server.key of the directory:
+#   self_signed_ca.pem  certificate CN=quic.test, SAN DNS:quic.test, a CA (basic constraints CA:TRUE) with the key of
+#                       server.key, which the server presents as it is and the client trusts as its CA
+#
 # The QUIC tests compare against the name in QUIC_TEST_SERVER_NAME (quic/quic_test_server.h), so keep quic.test in
 # sync. The private keys of the CAs are not needed by the tests and are discarded. The certificates are test data only.
 #
-# Usage: ./generate.sh [output directory] [rsa]   (default: the directory of this script)
+# Usage: ./generate.sh [output directory] [rsa|self-signed]   (default: the directory of this script)
 # Requires OpenSSL >= 1.1.1. Run the unit tests afterwards (cargo test, and ctest -L unit in a build with
 # -DBUILD_QUIC=ON for the QUIC tests).
 
@@ -65,6 +70,14 @@ EXT
 		-set_serial "0x$(openssl rand -hex 16)" -sha256 -days "$DAYS" -extfile "$TMP_DIR/server.ext" \
 		-out "$3" 2>/dev/null
 }
+
+if [ "${2:-}" = self-signed ]; then
+	openssl req -x509 -key "$OUT_DIR/server.key" -sha256 -days "$DAYS" -subj "/CN=quic.test" \
+		-addext "basicConstraints=critical,CA:TRUE" -addext "subjectAltName=DNS:quic.test" \
+		-out "$OUT_DIR/self_signed_ca.pem" 2>/dev/null
+	echo "Generated self_signed_ca.pem in $OUT_DIR"
+	exit 0
+fi
 
 if [ "${2:-}" != rsa ]; then
 generate_ca "csnet test CA" "$OUT_DIR/ca.pem" "$TMP_DIR/ca.key"

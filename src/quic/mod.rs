@@ -206,6 +206,15 @@ fn tls_config(config: &Config<'_>) -> Result<rustls::ClientConfig> {
     Ok(tls)
 }
 
+/// Starts the connection of quinn and boxes it. Out of line, so that the unboxed connection is only on its stack.
+#[inline(never)]
+fn start_connection(
+    endpoint: &mut Endpoint, client: ClientConfig, addr: SocketAddr, server_name: &str,
+) -> Result<(ConnectionHandle, Box<quinn_proto::Connection>)> {
+    let (handle, conn) = endpoint.connect(Instant::now(), client, addr, server_name).map_err(|_| Error::TlsSetupFail)?;
+    Ok((handle, Box::new(conn)))
+}
+
 fn transport_config() -> TransportConfig {
     let mut transport = TransportConfig::default();
     transport
@@ -228,7 +237,9 @@ pub struct Connection {
     remote: SocketAddr,
     endpoint: Endpoint,
     handle: ConnectionHandle,
-    conn: quinn_proto::Connection,
+    /// Boxed: the state of quinn is about 6 KB, and every move of a `Connection` (out of `connect`, into the
+    /// application's structures) took a copy of it on the stack, which embedded devices have little of.
+    conn: Box<quinn_proto::Connection>,
     stream: Option<StreamId>,
     /// The data that was written and not handed to quinn yet
     pending: VecDeque<u8>,
@@ -272,8 +283,7 @@ impl Connection {
         client.transport_config(Arc::new(transport_config()));
         // Without a server name, no SNI is sent: the address is the name of the server
         let server_name = config.server_name.map(str::to_owned).unwrap_or_else(|| addr.ip().to_string());
-        let (handle, conn) =
-            endpoint.connect(Instant::now(), client, addr, &server_name).map_err(|_| Error::TlsSetupFail)?;
+        let (handle, conn) = start_connection(&mut endpoint, client, addr, &server_name)?;
 
         let mut c = Connection {
             socket,
